@@ -51,6 +51,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y protobuf-compiler
+          pip install protobuf grpcio-tools
       
       - name: Cache Gradle packages
         uses: actions/cache@v4
