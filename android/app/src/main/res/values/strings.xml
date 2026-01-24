@@ -125,6 +125,9 @@
     <string name="preferences_reset_mappings_summary">Restore default controller button mappings</string>
     <string name="preferences_reset_mappings_confirm_title">Reset Mappings?</string>
     <string name="preferences_reset_mappings_confirm_message">This will restore all controller button mappings to their default values.</string>
+    <string name="preferences_button_mapping_conflict_title">Mapping Conflict</string>
+    <string name="preferences_button_mapping_conflict_message">%1$s is already mapped to %2$s.\n\nDo you want to reassign it to %3$s?\n\nThis will clear the mapping from %2$s.</string>
+    <string name="action_confirm">Confirm</string>
     <string name="action_reset">Reset</string>
     <string name="action_cancel">Cancel</string>
     

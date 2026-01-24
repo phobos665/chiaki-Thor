@@ -17,6 +17,7 @@ class SettingsControllerMappingFragment : PreferenceFragmentCompat(), TitleFragm
 {
 	private var currentMappingPreference: Preference? = null
 	private var mappingDialog: AlertDialog? = null
+	private var conflictDialog: AlertDialog? = null
 
 	override fun getTitle(resources: Resources) = resources.getString(R.string.preferences_controller_mapping_title)
 
@@ -67,6 +68,79 @@ class SettingsControllerMappingFragment : PreferenceFragmentCompat(), TitleFragm
 		}
 	}
 
+	private fun isInputAlreadyBound(keyCode: Int, excludeButtonKey: String, preferences: Preferences): String?
+	{
+		val allButtons = listOf(
+			"cross", "moon", "box", "pyramid",
+			"l1", "r1", "l2", "r2", "l3", "r3",
+			"options", "share", "ps", "touchpad"
+		)
+		
+		return allButtons.firstOrNull { buttonKey ->
+			buttonKey != excludeButtonKey && preferences.getButtonMapping(buttonKey) == keyCode
+		}
+	}
+
+	private fun getButtonNameForKey(buttonKey: String): String
+	{
+		return when (buttonKey)
+		{
+			"cross" -> getString(R.string.preferences_button_cross_title)
+			"moon" -> getString(R.string.preferences_button_moon_title)
+			"box" -> getString(R.string.preferences_button_box_title)
+			"pyramid" -> getString(R.string.preferences_button_pyramid_title)
+			"l1" -> getString(R.string.preferences_button_l1_title)
+			"r1" -> getString(R.string.preferences_button_r1_title)
+			"l2" -> getString(R.string.preferences_button_l2_title)
+			"r2" -> getString(R.string.preferences_button_r2_title)
+			"l3" -> getString(R.string.preferences_button_l3_title)
+			"r3" -> getString(R.string.preferences_button_r3_title)
+			"options" -> getString(R.string.preferences_button_options_title)
+			"share" -> getString(R.string.preferences_button_share_title)
+			"ps" -> getString(R.string.preferences_button_ps_title)
+			"touchpad" -> getString(R.string.preferences_button_touchpad_title)
+			else -> buttonKey
+		}
+	}
+
+	private fun updateButtonPreferenceSummary(buttonKey: String, preferences: Preferences)
+	{
+		val prefKey = "button_mapping_$buttonKey"
+		preferenceScreen.findPreference<Preference>(prefKey)?.apply {
+			summary = getKeyCodeName(preferences.getButtonMapping(buttonKey))
+		}
+	}
+
+	private fun showDuplicateKeyConfirmation(
+		newButtonKey: String,
+		keyCode: Int,
+		existingButtonKey: String,
+		preferences: Preferences
+	)
+	{
+		val existingButtonName = getButtonNameForKey(existingButtonKey)
+		val newButtonName = getButtonNameForKey(newButtonKey)
+		val keyName = getKeyCodeName(keyCode)
+
+		conflictDialog?.dismiss()
+		conflictDialog = AlertDialog.Builder(requireContext())
+			.setTitle(R.string.preferences_button_mapping_conflict_title)
+			.setMessage(getString(R.string.preferences_button_mapping_conflict_message, keyName, existingButtonName, newButtonName))
+			.setPositiveButton(R.string.action_confirm) { _, _ ->
+				// Clear the old mapping
+				preferences.clearButtonMapping(existingButtonKey)
+				updateButtonPreferenceSummary(existingButtonKey, preferences)
+				
+				// Set the new mapping
+				preferences.saveButtonMapping(newButtonKey, keyCode)
+				currentMappingPreference?.summary = getKeyCodeName(keyCode)
+			}
+			.setNegativeButton(R.string.action_cancel, null)
+			.create()
+		conflictDialog?.show()
+	}
+
+
 	private fun showMappingDialog(buttonKey: String, titleRes: Int, preferences: Preferences)
 	{
 		mappingDialog?.dismiss()
@@ -88,11 +162,22 @@ class SettingsControllerMappingFragment : PreferenceFragmentCompat(), TitleFragm
 			.setOnKeyListener { dialog, keyCode, event ->
 				if (event.action == KeyEvent.ACTION_DOWN && keyCode != KeyEvent.KEYCODE_BACK)
 				{
-					// Save the mapping
-					preferences.saveButtonMapping(buttonKey, keyCode)
-					currentMappingPreference?.summary = getKeyCodeName(keyCode)
-					dialog.dismiss()
-					mappingDialog = null
+					// Check if this key is already mapped to another button
+					val alreadyBoundInput = isInputAlreadyBound(keyCode, buttonKey, preferences)
+					if (alreadyBoundInput != null)
+					{
+						// Show confirmation dialog
+						showDuplicateKeyConfirmation(buttonKey, keyCode, existingButton, preferences)
+						dialog.dismiss()
+						mappingDialog = null
+					}
+					else
+					{
+						preferences.saveButtonMapping(buttonKey, keyCode)
+						currentMappingPreference?.summary = getKeyCodeName(keyCode)
+						dialog.dismiss()
+						mappingDialog = null
+					}
 					true
 				}
 				else
@@ -164,6 +249,8 @@ class SettingsControllerMappingFragment : PreferenceFragmentCompat(), TitleFragm
 	{
 		mappingDialog?.dismiss()
 		mappingDialog = null
+		conflictDialog?.dismiss()
+		conflictDialog = null
 		super.onDestroyView()
 	}
 }
