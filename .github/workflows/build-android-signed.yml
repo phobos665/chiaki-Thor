@@ -88,19 +88,25 @@ jobs:
         run: |
           chmod +x gradlew
           ./gradlew assembleRelease
+
+      - name: Rename APK
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          mv android/app/build/outputs/apk/release/app-release.apk \
+             android/app/build/outputs/apk/release/chiaki-android-${{ github.ref_name }}.apk
       
       - name: Upload Release APK
         if: startsWith(github.ref, 'refs/tags/')
         uses: actions/upload-artifact@v4
         with:
-          name: chiaki-android-signed-${{ github.sha }}
-          path: android/app/build/outputs/apk/release/app-release.apk
+          name: chiaki-android-${{ github.ref_name }}
+          path: android/app/build/outputs/apk/release/chiaki-android-${{ github.ref_name }}.apk
       
       - name: Create Release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v1
         with:
-          files: android/app/build/outputs/apk/release/app-release.apk
+          files: android/app/build/outputs/apk/release/chiaki-android-${{ github.ref_name }}.apk
           draft: false
           prerelease: false
         env:
