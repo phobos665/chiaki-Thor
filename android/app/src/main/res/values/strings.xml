@@ -97,7 +97,7 @@
     
     <!-- Controller Mapping -->
     <string name="preferences_controller_mapping_title">Controller Mapping</string>
-    <string name="preferences_controller_mapping_summary">Remap controller buttons for PS4/PS5 streaming</string>
+    <string name="preferences_controller_mapping_summary">Remap controller inputs</string>
     <string name="preferences_controller_mapping_category_face_buttons">Face Buttons</string>
     <string name="preferences_controller_mapping_category_shoulder_buttons">Shoulder Buttons</string>
     <string name="preferences_controller_mapping_category_stick_buttons">Stick Buttons</string>
