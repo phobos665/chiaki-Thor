@@ -144,7 +144,6 @@ class SettingsControllerMappingFragment : PreferenceFragmentCompat(), TitleFragm
 	private fun showMappingDialog(buttonKey: String, titleRes: Int, preferences: Preferences)
 	{
 		mappingDialog?.dismiss()
-		
 		val builder = AlertDialog.Builder(requireContext())
 			.setTitle(getString(R.string.preferences_button_mapping_dialog_title, getString(titleRes)))
 			.setMessage(R.string.preferences_button_mapping_dialog_message)
@@ -167,7 +166,7 @@ class SettingsControllerMappingFragment : PreferenceFragmentCompat(), TitleFragm
 					if (alreadyBoundInput != null)
 					{
 						// Show confirmation dialog
-						showDuplicateKeyConfirmation(buttonKey, keyCode, existingButton, preferences)
+						showDuplicateKeyConfirmation(buttonKey, keyCode, alreadyBoundInput, preferences)
 						dialog.dismiss()
 						mappingDialog = null
 					}
