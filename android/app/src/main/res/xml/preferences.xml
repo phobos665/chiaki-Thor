@@ -21,6 +21,12 @@
             app:icon="@drawable/ic_gamepad" />
 
         <SwitchPreference
+            app:key="@string/preferences_touchpad_fullscreen_enabled_key"
+            app:title="@string/preferences_touchpad_fullscreen_enabled_title"
+            app:summary="@string/preferences_touchpad_fullscreen_enabled_summary"
+            app:icon="@drawable/ic_gamepad" />
+
+        <SwitchPreference
             app:key="@string/preferences_swap_cross_moon_key"
             app:title="@string/preferences_swap_cross_moon_title"
             app:summary="@string/preferences_swap_cross_moon_summary"

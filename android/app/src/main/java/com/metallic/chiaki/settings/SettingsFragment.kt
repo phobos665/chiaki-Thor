@@ -27,6 +27,7 @@ class DataStore(val preferences: Preferences): PreferenceDataStore()
 		preferences.rumbleEnabledKey -> preferences.rumbleEnabled
 		preferences.motionEnabledKey -> preferences.motionEnabled
 		preferences.buttonHapticEnabledKey -> preferences.buttonHapticEnabled
+		preferences.touchpadFullscreenEnabledKey -> preferences.touchpadFullscreenEnabled
 		else -> defValue
 	}
 
@@ -39,6 +40,17 @@ class DataStore(val preferences: Preferences): PreferenceDataStore()
 			preferences.rumbleEnabledKey -> preferences.rumbleEnabled = value
 			preferences.motionEnabledKey -> preferences.motionEnabled = value
 			preferences.buttonHapticEnabledKey -> preferences.buttonHapticEnabled = value
+			preferences.touchpadFullscreenEnabledKey ->
+			{
+				preferences.touchpadFullscreenEnabled = value
+				// Make the touchscreen act as the touchpad from the next stream on.
+				// It can still be toggled in the stream menu with "Touchpad only".
+				if(value)
+				{
+					preferences.touchpadOnlyEnabled = true
+					preferences.onScreenControlsEnabled = false
+				}
+			}
 		}
 	}
 

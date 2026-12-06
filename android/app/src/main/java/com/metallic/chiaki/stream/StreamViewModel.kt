@@ -29,6 +29,7 @@ class StreamViewModel(val application: Application, val connectInfo: ConnectInfo
 	override fun onCleared()
 	{
 		super.onCleared()
+		input.release()
 		_session?.shutdown()
 	}
 

@@ -138,6 +138,11 @@ class Preferences(context: Context)
 			it.copy(bitrate = bitrate)
 	}
 
+	val touchpadFullscreenEnabledKey get() = resources.getString(R.string.preferences_touchpad_fullscreen_enabled_key)
+	var touchpadFullscreenEnabled
+		get() = sharedPreferences.getBoolean(touchpadFullscreenEnabledKey, false)
+		set(value) { sharedPreferences.edit().putBoolean(touchpadFullscreenEnabledKey, value).apply() }
+
 	// Button Mapping
 	fun getButtonMapping(buttonKey: String): Int =
 		sharedPreferences.getInt("button_mapping_$buttonKey", getDefaultButtonMapping(buttonKey))
@@ -154,29 +159,11 @@ class Preferences(context: Context)
 
 	fun resetButtonMappingsToDefault()
 	{
-		val buttons = listOf("cross", "moon", "box", "pyramid", "l1", "r1", "l2", "r2", 
-			"l3", "r3", "options", "share", "ps", "touchpad")
-		buttons.forEach { buttonKey ->
-			saveButtonMapping(buttonKey, getDefaultButtonMapping(buttonKey))
+		MappableInput.values().forEach {
+			saveButtonMapping(it.key, getDefaultButtonMapping(it.key))
 		}
 	}
 
-	private fun getDefaultButtonMapping(buttonKey: String): Int = when(buttonKey)
-	{
-		"cross" -> android.view.KeyEvent.KEYCODE_BUTTON_A
-		"moon" -> android.view.KeyEvent.KEYCODE_BUTTON_B
-		"box" -> android.view.KeyEvent.KEYCODE_BUTTON_X
-		"pyramid" -> android.view.KeyEvent.KEYCODE_BUTTON_Y
-		"l1" -> android.view.KeyEvent.KEYCODE_BUTTON_L1
-		"r1" -> android.view.KeyEvent.KEYCODE_BUTTON_R1
-		"l2" -> android.view.KeyEvent.KEYCODE_BUTTON_L2
-		"r2" -> android.view.KeyEvent.KEYCODE_BUTTON_R2
-		"l3" -> android.view.KeyEvent.KEYCODE_BUTTON_THUMBL
-		"r3" -> android.view.KeyEvent.KEYCODE_BUTTON_THUMBR
-		"options" -> android.view.KeyEvent.KEYCODE_BUTTON_START
-		"share" -> android.view.KeyEvent.KEYCODE_BUTTON_SELECT
-		"ps" -> android.view.KeyEvent.KEYCODE_BUTTON_MODE
-		"touchpad" -> android.view.KeyEvent.KEYCODE_BUTTON_C
-		else -> -1
-	}
+	private fun getDefaultButtonMapping(buttonKey: String): Int =
+		MappableInput.fromKey(buttonKey)?.defaultKeyCode ?: -1
 }

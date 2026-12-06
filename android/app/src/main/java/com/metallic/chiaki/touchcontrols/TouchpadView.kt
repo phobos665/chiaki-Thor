@@ -74,6 +74,17 @@ class TouchpadView @JvmOverloads constructor(
 
 	private var buttonHeld = false
 
+	/**
+	 * Whether to draw the touchpad graphic while it is touched.
+	 * Turned off when the whole screen is the touchpad, so the stream stays visible.
+	 */
+	var drawTouchFeedback = true
+		set(value)
+		{
+			field = value
+			invalidate()
+		}
+
 	init
 	{
 		context.theme.obtainStyledAttributes(attrs, R.styleable.TouchpadView, 0, 0).apply {
@@ -87,7 +98,7 @@ class TouchpadView @JvmOverloads constructor(
 	override fun onDraw(canvas: Canvas)
 	{
 		super.onDraw(canvas)
-		if(pointerTouches.values.find { !it.lifted } == null)
+		if(!drawTouchFeedback || pointerTouches.values.find { !it.lifted } == null)
 			return
 		val drawable = if(state.buttons and ControllerState.BUTTON_TOUCHPAD != 0U) drawablePressed else drawableIdle
 		drawable?.setBounds(paddingLeft, paddingTop, width - paddingRight, height - paddingBottom)
