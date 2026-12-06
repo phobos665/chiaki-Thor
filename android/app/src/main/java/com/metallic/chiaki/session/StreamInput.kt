@@ -2,16 +2,29 @@ package com.metallic.chiaki.session
 
 import android.content.Context
 import android.hardware.*
+import android.os.Handler
+import android.os.Looper
 import android.view.*
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.OnLifecycleEvent
+import com.metallic.chiaki.common.MappableInput
+import com.metallic.chiaki.common.MappedAction
 import com.metallic.chiaki.common.Preferences
 import com.metallic.chiaki.lib.ControllerState
+import kotlin.math.roundToInt
 
 class StreamInput(val context: Context, val preferences: Preferences)
 {
+	companion object
+	{
+		// Fraction of the touchpad a mapped swipe travels across, and how it is animated
+		private const val SWIPE_DISTANCE = 0.6f
+		private const val SWIPE_STEPS = 8
+		private const val SWIPE_STEP_MS = 16L
+	}
+
 	var controllerStateChangedCallback: ((ControllerState) -> Unit)? = null
 
 	val controllerState: ControllerState get()
@@ -44,7 +57,8 @@ class StreamInput(val context: Context, val preferences: Preferences)
 	}
 
 	private val sensorControllerState = ControllerState() // from Motion Sensors
-	private val keyControllerState = ControllerState() // from KeyEvents
+	// from KeyEvents. Its touch ids start at 64 so they don't clash with on-screen touchpad touches.
+	private val keyControllerState = ControllerState(touchIdNext = 64U)
 	private val motionControllerState = ControllerState() // from MotionEvents
 	var touchControllerState = ControllerState()
 		set(value)
@@ -120,78 +134,114 @@ class StreamInput(val context: Context, val preferences: Preferences)
 		controllerStateChangedCallback?.let { it(controllerState) }
 	}
 
+	// Reverse mapping from Android key code to the mapped input, built once per session
+	private val keyCodeToInput: Map<Int, MappableInput> = MappableInput.values()
+		.mapNotNull { input -> preferences.getButtonMapping(input.key).takeIf { it >= 0 }?.let { it to input } }
+		.toMap()
+
+	private val mainHandler = Handler(Looper.getMainLooper())
+
+	// Touchpad touches held down by a mapped key, keyed by that key's input
+	private val keyTouches = mutableMapOf<MappableInput, UByte>()
+
+	private fun touchpadPos(fraction: Float, size: UShort): UShort =
+		(fraction * (size.toInt() - 1)).roundToInt().coerceIn(0, size.toInt() - 1).toUShort()
+
+	private fun mappedButtonMask(mask: UInt): UInt =
+		if(!swapCrossMoon)
+			mask
+		else when(mask)
+		{
+			ControllerState.BUTTON_CROSS -> ControllerState.BUTTON_MOON
+			ControllerState.BUTTON_MOON -> ControllerState.BUTTON_CROSS
+			ControllerState.BUTTON_BOX -> ControllerState.BUTTON_PYRAMID
+			ControllerState.BUTTON_PYRAMID -> ControllerState.BUTTON_BOX
+			else -> mask
+		}
+
+	private fun setKeyButton(mask: UInt, pressed: Boolean)
+	{
+		keyControllerState.buttons =
+			if(pressed)
+				keyControllerState.buttons or mask
+			else
+				keyControllerState.buttons and mask.inv()
+	}
+
+	private fun touchpadPress(input: MappableInput, action: MappedAction.TouchpadPress, pressed: Boolean)
+	{
+		if(pressed)
+		{
+			if(keyTouches.containsKey(input))
+				return // key repeat
+			val id = keyControllerState.startTouch(
+				touchpadPos(action.x, ControllerState.TOUCHPAD_WIDTH),
+				touchpadPos(action.y, ControllerState.TOUCHPAD_HEIGHT))
+			if(id != null)
+				keyTouches[input] = id
+			setKeyButton(ControllerState.BUTTON_TOUCHPAD, true)
+		}
+		else
+		{
+			keyTouches.remove(input)?.let { keyControllerState.stopTouch(it) }
+			// keep the click while another touchpad key is still held
+			if(keyTouches.keys.none { it.action is MappedAction.TouchpadPress })
+				setKeyButton(ControllerState.BUTTON_TOUCHPAD, false)
+		}
+	}
+
+	private fun touchpadSwipe(input: MappableInput, action: MappedAction.TouchpadSwipe)
+	{
+		if(keyTouches.containsKey(input))
+			return // swipe still running
+		val fromX = 0.5f - action.dx * SWIPE_DISTANCE / 2.0f
+		val fromY = 0.5f - action.dy * SWIPE_DISTANCE / 2.0f
+		val id = keyControllerState.startTouch(
+			touchpadPos(fromX, ControllerState.TOUCHPAD_WIDTH),
+			touchpadPos(fromY, ControllerState.TOUCHPAD_HEIGHT)) ?: return
+		keyTouches[input] = id
+		for(step in 1..SWIPE_STEPS)
+		{
+			mainHandler.postDelayed({
+				val t = step.toFloat() / SWIPE_STEPS
+				keyControllerState.setTouchPos(id,
+					touchpadPos(fromX + action.dx * SWIPE_DISTANCE * t, ControllerState.TOUCHPAD_WIDTH),
+					touchpadPos(fromY + action.dy * SWIPE_DISTANCE * t, ControllerState.TOUCHPAD_HEIGHT))
+				controllerStateUpdated()
+			}, step * SWIPE_STEP_MS)
+		}
+		mainHandler.postDelayed({
+			keyControllerState.stopTouch(id)
+			keyTouches.remove(input)
+			controllerStateUpdated()
+		}, (SWIPE_STEPS + 1) * SWIPE_STEP_MS)
+	}
+
 	fun dispatchKeyEvent(event: KeyEvent): Boolean
 	{
 		//Log.i("StreamSession", "key event $event")
 		if(event.action != KeyEvent.ACTION_DOWN && event.action != KeyEvent.ACTION_UP)
 			return false
 
-		// Create reverse mapping from keycode to button key
-		val keyCodeToButton = mapOf(
-			preferences.getButtonMapping("cross") to "cross",
-			preferences.getButtonMapping("moon") to "moon",
-			preferences.getButtonMapping("box") to "box",
-			preferences.getButtonMapping("pyramid") to "pyramid",
-			preferences.getButtonMapping("l1") to "l1",
-			preferences.getButtonMapping("r1") to "r1",
-			preferences.getButtonMapping("l2") to "l2",
-			preferences.getButtonMapping("r2") to "r2",
-			preferences.getButtonMapping("l3") to "l3",
-			preferences.getButtonMapping("r3") to "r3",
-			preferences.getButtonMapping("options") to "options",
-			preferences.getButtonMapping("share") to "share",
-			preferences.getButtonMapping("ps") to "ps",
-			preferences.getButtonMapping("touchpad") to "touchpad"
-		)
+		val input = keyCodeToInput[event.keyCode] ?: return false
+		val pressed = event.action == KeyEvent.ACTION_DOWN
 
-		val buttonKey = keyCodeToButton[event.keyCode]
-
-		// Handle L2/R2 triggers (analog)
-		if (buttonKey == "l2")
+		when(val action = input.action)
 		{
-			keyControllerState.l2State = if(event.action == KeyEvent.ACTION_DOWN) UByte.MAX_VALUE else 0U
-			controllerStateUpdated()
-			return true
-		}
-		if (buttonKey == "r2")
-		{
-			keyControllerState.r2State = if(event.action == KeyEvent.ACTION_DOWN) UByte.MAX_VALUE else 0U
-			controllerStateUpdated()
-			return true
-		}
-
-		// Map button key to controller state button mask
-		val buttonMask: UInt? = when(buttonKey)
-		{
-			"cross" -> if(swapCrossMoon) ControllerState.BUTTON_MOON else ControllerState.BUTTON_CROSS
-			"moon" -> if(swapCrossMoon) ControllerState.BUTTON_CROSS else ControllerState.BUTTON_MOON
-			"box" -> if(swapCrossMoon) ControllerState.BUTTON_PYRAMID else ControllerState.BUTTON_BOX
-			"pyramid" -> if(swapCrossMoon) ControllerState.BUTTON_BOX else ControllerState.BUTTON_PYRAMID
-			"l1" -> ControllerState.BUTTON_L1
-			"r1" -> ControllerState.BUTTON_R1
-			"l3" -> ControllerState.BUTTON_L3
-			"r3" -> ControllerState.BUTTON_R3
-			"options" -> ControllerState.BUTTON_OPTIONS
-			"share" -> ControllerState.BUTTON_SHARE
-			"ps" -> ControllerState.BUTTON_PS
-			"touchpad" -> ControllerState.BUTTON_TOUCHPAD
-			else -> null
-		}
-
-		if (buttonMask == null)
-			return false
-
-		keyControllerState.buttons = keyControllerState.buttons.run {
-			when(event.action)
-			{
-				KeyEvent.ACTION_DOWN -> this or buttonMask
-				KeyEvent.ACTION_UP -> this and buttonMask.inv()
-				else -> this
-			}
+			is MappedAction.Button -> setKeyButton(mappedButtonMask(action.mask), pressed)
+			MappedAction.L2 -> keyControllerState.l2State = if(pressed) UByte.MAX_VALUE else 0U
+			MappedAction.R2 -> keyControllerState.r2State = if(pressed) UByte.MAX_VALUE else 0U
+			is MappedAction.TouchpadPress -> touchpadPress(input, action, pressed)
+			is MappedAction.TouchpadSwipe -> if(pressed) touchpadSwipe(input, action)
 		}
 
 		controllerStateUpdated()
 		return true
+	}
+
+	fun release()
+	{
+		mainHandler.removeCallbacksAndMessages(null)
 	}
 
 	fun onGenericMotionEvent(event: MotionEvent): Boolean

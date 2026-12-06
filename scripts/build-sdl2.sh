@@ -6,7 +6,7 @@ cd $(dirname "${BASH_SOURCE[0]}")/..
 cd "./$1"
 ROOT="`pwd`"
 
-SDL_VER=2.30.8
+SDL_VER=2.32.10
 URL=https://github.com/libsdl-org/SDL/releases/download/release-${SDL_VER}/SDL2-${SDL_VER}.tar.gz
 FILE=SDL2-${SDL_VER}.tar.gz
 DIR=SDL2-${SDL_VER}
@@ -18,9 +18,10 @@ fi
 
 cd "$DIR" || exit 1
 
-mkdir -p build && cd build || exit 1
+INSTALL_PREFIX="${INSTALL_PREFIX:=/usr}"
+
 cmake \
-	-DCMAKE_INSTALL_PREFIX="/usr" \
+	-G "Ninja" -B build -DCMAKE_INSTALL_PREFIX="$INSTALL_PREFIX" \
 	-DSDL_ATOMIC=ON \
 	-DSDL_AUDIO=ON \
 	-DSDL_CPUINFO=ON \
@@ -45,9 +46,8 @@ cmake \
 	-DSDL_SNDIO=OFF \
 	-DSDL_ARTS=OFF \
 	-DSDL_PULSEAUDIO=OFF \
-	-DSDL_PIPEWIRE=ON \
-	..
+	-DSDL_PIPEWIRE=ON
 # SDL_THREADS is not needed, but it doesn't compile without
 
-make -j4
-make install
+cmake --build build --config RelWithDebInfo --clean-first
+cmake --install build --prefix "$INSTALL_PREFIX"

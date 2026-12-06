@@ -35,9 +35,13 @@
 #include <QObject>
 #include <QImage>
 #include <QMouseEvent>
+#include <QMutex>
 #include <QTimer>
 #include <QQueue>
 #include <QElapsedTimer>
+#include <QThread>
+#include <QWaitCondition>
+#include <QAtomicInteger>
 #if CHIAKI_GUI_ENABLE_SPEEX
 #include <QQueue>
 #include <speex/speex_echo.h>
@@ -59,59 +63,66 @@ typedef struct haptic_packet_t
    	int16_t haptic_packet[30];
     uint64_t timestamp;
 } haptic_packet_t;
+
+class SdeckHapticsWorker;
 #endif
 
-struct StreamSessionConnectInfo
-{
-	Settings *settings;
-	QMap<Qt::Key, int> key_map;
-	Decoder decoder;
-	QString hw_decoder;
-	AVBufferRef *hw_device_ctx;
-	QString audio_out_device;
-	QString audio_in_device;
-	uint32_t log_level_mask;
-	QString log_file;
-	ChiakiTarget target;
-	QString host;
-	QString nickname;
-	QByteArray regist_key;
-	QByteArray morning;
-	QString initial_login_pin;
-	ChiakiConnectVideoProfile video_profile;
-	double packet_loss_max;
-	unsigned int audio_buffer_size;
-	int audio_volume;
-	bool fullscreen;
-	bool zoom;
-	bool stretch;
-	bool enable_keyboard;
-	bool keyboard_controller_enabled;
-	bool mouse_touch_enabled;
-	bool enable_dualsense;
-	bool auto_regist;
-	float haptic_override;
-	ChiakiDisableAudioVideo audio_video_disabled;
-	RumbleHapticsIntensity rumble_haptics_intensity;
-	bool buttons_by_pos;
-	bool start_mic_unmuted;
+	struct StreamSessionConnectInfo
+	{
+		Settings *settings;
+		QMap<Qt::Key, int> key_map;
+		Decoder decoder;
+		QString hw_decoder;
+		AVBufferRef *hw_device_ctx;
+		QString audio_out_device;
+		QString audio_in_device;
+		uint32_t log_level_mask;
+		bool log_sanitize = true;
+		QString log_file;
+		ChiakiTarget target;
+		QString host;
+		QString nickname;
+		QByteArray regist_key;
+		QByteArray morning;
+		QString initial_login_pin;
+		ChiakiConnectVideoProfile video_profile;
+		double packet_loss_max;
+		unsigned int audio_buffer_size;
+		int audio_volume;
+		bool fullscreen;
+		bool zoom;
+		bool stretch;
+		bool enable_keyboard;
+		bool keyboard_controller_enabled;
+		bool mouse_touch_enabled;
+		bool enable_dualsense;
+		bool auto_regist;
+		float haptic_override;
+		ChiakiDisableAudioVideo audio_video_disabled;
+		RumbleHapticsIntensity rumble_haptics_intensity;
+		bool buttons_by_pos;
+		bool enable_idr_on_fec_failure;
+		bool start_mic_unmuted;
+		bool port_guessing_enabled;
+		int port_guess_count;
+		int port_guess_socket_count;
 #if CHIAKI_GUI_ENABLE_STEAMDECK_NATIVE
-	bool vertical_sdeck;
-	bool enable_steamdeck_haptics;
-# endif
-#if CHIAKI_GUI_ENABLE_SPEEX
-	bool speech_processing_enabled;
-	int32_t noise_suppress_level;
-	int32_t echo_suppress_level;
+		bool vertical_sdeck;
+		bool enable_steamdeck_haptics;
 #endif
-	QString duid;
-	QString psn_token;
-	QString psn_account_id;
-	uint16_t dpad_touch_increment;
-	uint dpad_touch_shortcut1;
-	uint dpad_touch_shortcut2;
-	uint dpad_touch_shortcut3;
-	uint dpad_touch_shortcut4;
+#if CHIAKI_GUI_ENABLE_SPEEX
+		bool speech_processing_enabled;
+		int32_t noise_suppress_level;
+		int32_t echo_suppress_level;
+#endif
+		QString duid;
+		QString psn_token;
+		QString psn_account_id;
+		uint16_t dpad_touch_increment;
+		uint dpad_touch_shortcut1;
+		uint dpad_touch_shortcut2;
+		uint dpad_touch_shortcut3;
+		uint dpad_touch_shortcut4;
 
 	StreamSessionConnectInfo() {}
 	StreamSessionConnectInfo(
@@ -147,6 +158,7 @@ class StreamSession : public QObject
 	Q_PROPERTY(double averagePacketLoss READ GetAveragePacketLoss NOTIFY AveragePacketLossChanged)
 	Q_PROPERTY(bool muted READ GetMuted WRITE SetMuted NOTIFY MutedChanged)
 	Q_PROPERTY(bool cantDisplay READ GetCantDisplay NOTIFY CantDisplayChanged)
+	Q_PROPERTY(int framesLost READ GetFramesLost NOTIFY FramesLostChanged)
 
 	private:
 		SessionLog log;
@@ -156,6 +168,9 @@ class StreamSession : public QObject
 		bool connected;
 		bool muted;
 		bool mic_connected;
+		bool port_guessing_enabled;
+		int port_guess_count;
+		int port_guess_socket_count;
 #ifdef Q_OS_MACOS
 		bool mic_authorization;
 #endif
@@ -165,7 +180,11 @@ class StreamSession : public QObject
 		int audio_volume;
 		double measured_bitrate = 0;
 		double average_packet_loss = 0;
+		int32_t frames_lost = 0;
+		int32_t pending_frames_lost = 0;
+		double packet_loss_max = 0;
 		QList<double> packet_loss_history;
+		QAtomicInteger<quint64> decoder_flush_generation{0};
 		bool cant_display = false;
 		int haptics_handheld;
 		float rumble_multiplier;
@@ -186,14 +205,10 @@ class StreamSession : public QObject
 
 #if CHIAKI_GUI_ENABLE_STEAMDECK_NATIVE
 		SDeck *sdeck;
+		QMutex sdeck_mutex;
+		QThread *sdeck_haptics_thread = nullptr;
+		SdeckHapticsWorker *sdeck_haptics_worker = nullptr;
 		ChiakiControllerState sdeck_state;
-		QQueue<haptic_packet_t> sdeck_hapticl;
-		QQueue<haptic_packet_t> sdeck_hapticr;
-		int16_t * sdeck_haptics_senderl;
-		int16_t * sdeck_haptics_senderr;
-		int sdeck_queue_segment;
-		uint64_t sdeck_last_haptic;
-		bool sdeck_skipl, sdeck_skipr;
 		bool enable_steamdeck_haptics;
 		ChiakiOrientationTracker sdeck_orient_tracker;
 		ChiakiAccelNewZero sdeck_accel_zero, sdeck_real_accel;
@@ -239,7 +254,17 @@ class StreamSession : public QObject
 		SDL_AudioDeviceID audio_out;
 		SDL_AudioDeviceID audio_in;
 		size_t audio_out_sample_size;
-		bool audio_out_drain_queue;
+		QMutex audio_out_ring_mutex;
+		QByteArray audio_out_ring_buf;
+		size_t audio_out_ring_read_pos = 0;
+		size_t audio_out_ring_write_pos = 0;
+		size_t audio_out_ring_fill = 0;
+		bool audio_out_overflow_logged = false;
+		QMutex audio_out_drain_mutex;
+		QWaitCondition audio_out_drain_wait;
+		QThread *audio_out_drain_thread = nullptr;
+		bool audio_out_drain_thread_running = false;
+		bool audio_out_drain_requested = false;
 		size_t haptics_buffer_size;
 		unsigned int audio_buffer_size;
 		ChiakiHolepunchSession holepunch_session;
@@ -247,15 +272,35 @@ class StreamSession : public QObject
 		SpeexEchoState *echo_state;
 		SpeexPreprocessState *preprocess_state;
 		bool speech_processing_enabled;
+		SDL_AudioCVT mic_speex_cvt;
+		SDL_AudioCVT echo_speex_cvt;
 		uint8_t *echo_resampler_buf, *mic_resampler_buf;
-		QQueue<int16_t *> echo_to_cancel;
+		QMutex echo_to_cancel_mutex;
+		QQueue<QByteArray> echo_to_cancel;
 #endif
 		SDL_AudioDeviceID haptics_output;
+		// A connected controller restarts the retries; older ones stop
+		quint64 haptics_retry_generation = 0;
+		size_t haptics_retry_attempt = 0;
+		SDL_AudioCVT haptics_cvt;
 		uint8_t *haptics_resampler_buf;
 		MicBuf mic_buf;
+		QMutex mic_ring_mutex;
+		QByteArray mic_ring_buf;
+		size_t mic_ring_read_pos = 0;
+		size_t mic_ring_write_pos = 0;
+		size_t mic_ring_fill = 0;
+		bool mic_ring_drain_queued = false;
+		bool mic_ring_overflow_logged = false;
+		QAtomicInteger<bool> mic_active = true;
 		QMap<Qt::Key, int> key_map;
 		QElapsedTimer connect_timer;
 
+		void StartAudioOutDrainThread();
+		void StopAudioOutDrainThread();
+		void AudioOutDrainThreadMain();
+		void QueueAudioOutData(const QByteArray &audio_data);
+		void DrainAudioOutRingBuffer();
 		void PushAudioFrame(int16_t *buf, size_t samples_count);
 		void PushHapticsFrame(uint8_t *buf, size_t buf_size);
 		void CantDisplayMessage(bool cant_display);
@@ -271,6 +316,7 @@ class StreamSession : public QObject
 #endif
 		void AdjustAdaptiveTriggerPacket(uint8_t *buf, uint8_t type);
 		void WaitHaptics();
+		void RetryHaptics(quint64 generation);
 
 	private slots:
 		void InitAudio(unsigned int channels, unsigned int rate);
@@ -280,8 +326,8 @@ class StreamSession : public QObject
 		void DisconnectHaptics();
 		void ConnectHaptics();
 #if CHIAKI_GUI_ENABLE_STEAMDECK_NATIVE
-		void SdeckQueueHaptics(haptic_packet_t packetl, haptic_packet_t packetr);
 		void ConnectSdeckHaptics();
+		void StopSdeckHaptics();
 #endif
 		void QueueRumbleHaptics(uint16_t strength);
 		void ConnectRumbleHaptics();
@@ -296,6 +342,7 @@ class StreamSession : public QObject
 		void Start();
 		void Stop();
 		void GoToBed();
+	Q_INVOKABLE bool RequestIDR();
 		void ToggleMute();
 		void SetLoginPIN(const QString &pin);
 		void GoHome();
@@ -303,6 +350,8 @@ class StreamSession : public QObject
 		bool GetConnected() { return connected; }
 		double GetMeasuredBitrate()	{ return measured_bitrate; }
 		double GetAveragePacketLoss()	{ return average_packet_loss; }
+		quint64 DecoderFlushGeneration() const { return decoder_flush_generation.loadRelaxed(); }
+		int GetFramesLost()		{ return frames_lost; }
 		bool GetMuted()	{ return muted; }
 		void SetMuted(bool enable)	{ if (enable != muted) ToggleMute(); }
 		void SetAudioVolume(int volume) { audio_volume = volume; }
@@ -322,6 +371,11 @@ class StreamSession : public QObject
 		void HandleMouseReleaseEvent(QMouseEvent *event);
 		void HandleMousePressEvent(QMouseEvent *event);
 		void HandleMouseMoveEvent(QMouseEvent *event, qreal width, qreal height);
+#if CHIAKI_GUI_ENABLE_SPEEX
+		bool ProcessMicFrame(int16_t *echo_buf);
+#endif
+		void QueueMicData(const uint8_t *micdata, size_t micdata_size);
+		void DrainMicRingBuffer();
 		void ReadMic(const QByteArray &micdata);
 
 		void BlockInput(bool block) { input_block = block ? 1 : 2; SendFeedbackState(); }
@@ -341,8 +395,10 @@ class StreamSession : public QObject
 		void ConnectedChanged();
 		void MeasuredBitrateChanged();
 		void AveragePacketLossChanged();
+		void FramesLostChanged();
 		void MutedChanged();
 		void CantDisplayChanged(bool cant_display);
+		void FecFailure();
 
 	private slots:
 		void UpdateGamepads();

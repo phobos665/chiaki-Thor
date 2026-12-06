@@ -11,6 +11,54 @@
 #include <chiaki/config.h>
 
 #define SETTINGS_VERSION 2
+static const int PORT_GUESS_COUNT_DEFAULT = 75;
+static const int PORT_GUESS_SOCKS_DEFAULT = 250;
+
+static const QMap<PlaceboFrameMixer, QString> placebo_frame_mixer_values = {
+	{ PlaceboFrameMixer::None, "none" },
+	{ PlaceboFrameMixer::Oversample, "oversample" },
+	{ PlaceboFrameMixer::Hermite, "hermite" },
+	{ PlaceboFrameMixer::Linear, "linear" },
+	{ PlaceboFrameMixer::Cubic, "cubic" },
+};
+
+static const PlaceboFrameMixer placebo_frame_mixer_default = PlaceboFrameMixer::None;
+
+static const QMap<QString, PlaceboFrameMixer> placebo_frame_mixer_lookup = {
+	{ "none", PlaceboFrameMixer::None },
+	{ "oversample", PlaceboFrameMixer::Oversample },
+	{ "hermite", PlaceboFrameMixer::Hermite },
+	{ "linear", PlaceboFrameMixer::Linear },
+	{ "cubic", PlaceboFrameMixer::Cubic },
+};
+
+static const QMap<PlaceboDeinterlacePreset, QString> placebo_deinterlace_preset_values = {
+	{ PlaceboDeinterlacePreset::Default, "default" },
+};
+
+static const PlaceboDeinterlacePreset placebo_deinterlace_preset_default = PlaceboDeinterlacePreset::Default;
+
+static const QMap<QString, PlaceboDeinterlacePreset> placebo_deinterlace_preset_lookup = {
+	{ "default", PlaceboDeinterlacePreset::Default },
+};
+
+static const QMap<PlaceboDeinterlaceAlgorithm, QString> placebo_deinterlace_algo_values = {
+	{ PlaceboDeinterlaceAlgorithm::Weave, "weave" },
+	{ PlaceboDeinterlaceAlgorithm::Bob, "bob" },
+	{ PlaceboDeinterlaceAlgorithm::Yadif, "yadif" },
+	{ PlaceboDeinterlaceAlgorithm::Bwdif, "bwdif" },
+};
+
+static const PlaceboDeinterlaceAlgorithm placebo_deinterlace_algo_default = PlaceboDeinterlaceAlgorithm::Yadif;
+
+static const QMap<QString, PlaceboDeinterlaceAlgorithm> placebo_deinterlace_algo_lookup = {
+	{ "weave", PlaceboDeinterlaceAlgorithm::Weave },
+	{ "bob", PlaceboDeinterlaceAlgorithm::Bob },
+	{ "yadif", PlaceboDeinterlaceAlgorithm::Yadif },
+	{ "bwdif", PlaceboDeinterlaceAlgorithm::Bwdif },
+};
+
+static const QString frame_mixer_key = QStringLiteral("settings/placebo_frame_mixer");
 
 static void MigrateSettingsTo2(QSettings *settings)
 {
@@ -82,13 +130,61 @@ static void InitializePlaceboSettings(QSettings *settings)
 		return;
 	settings->beginGroup("placebo_settings");
 	settings->setValue("version", "0");
-	settings->setValue("upscaler", "ewa_lanczossharp");
+	settings->setValue("upscaler", "ewa_lanczos");
+	settings->setValue("deinterlace", "no");
+	settings->setValue("deinterlace_preset", "default");
+	settings->setValue("deinterlace_algo", "yadif");
+	settings->setValue("deinterlace_skip_spatial", "no");
 	settings->setValue("deband", "yes");
 	settings->setValue("peak_detect_preset", "high_quality");
 	settings->setValue("color_map_preset", "high_quality");
 	settings->setValue("contrast_recovery", 0.3);
 	settings->setValue("peak_percentile", 99.995);
 	settings->endGroup();
+}
+
+static void MigrateLegacyFrameMixerSetting(QSettings *settings, QSettings *placebo_settings,
+                                           const QStringList *profiles = nullptr, bool allowOverwrite = false)
+{
+	if (!settings || !placebo_settings)
+		return;
+	if (settings->contains(frame_mixer_key) && !allowOverwrite)
+		return;
+
+	placebo_settings->beginGroup("placebo_settings");
+	if (!placebo_settings->contains("frame_mixer")) {
+		placebo_settings->endGroup();
+		return;
+	}
+	const QString legacy = placebo_settings->value("frame_mixer").toString().trimmed().toLower();
+	if (legacy.isEmpty()) {
+		placebo_settings->endGroup();
+		return;
+	}
+	const auto it = placebo_frame_mixer_lookup.constFind(legacy);
+	if (it == placebo_frame_mixer_lookup.constEnd()) {
+		placebo_settings->endGroup();
+		return;
+	}
+	const QString mapped = placebo_frame_mixer_values[it.value()];
+
+	auto apply_frame_mixer = [&](QSettings &target) {
+		if (!allowOverwrite && target.contains(frame_mixer_key))
+			return;
+		target.setValue(frame_mixer_key, mapped);
+	};
+
+	apply_frame_mixer(*settings);
+	if (profiles) {
+		for (const QString &profile : *profiles) {
+			QSettings profile_settings(QCoreApplication::organizationName(),
+			                           QStringLiteral("%1-%2").arg(QCoreApplication::applicationName(), profile));
+			apply_frame_mixer(profile_settings);
+		}
+	}
+
+	placebo_settings->remove("frame_mixer");
+	placebo_settings->endGroup();
 }
 
 static void MigrateVideoProfile(QSettings *settings)
@@ -188,6 +284,7 @@ Settings::Settings(const QString &conf, QObject *parent) : QObject(parent),
 	default_settings.setValue("version", SETTINGS_VERSION);
 	LoadProfiles();
 	InitializePlaceboSettings(&placebo_settings);
+	MigrateLegacyFrameMixerSetting(&settings, &placebo_settings, &profiles);
 }
 
 void Settings::ExportSettings(QString filepath)
@@ -267,6 +364,7 @@ void Settings::ImportSettings(QString filepath)
 		{
 			settings.setValue( *i, settings_backup.value( *i ) );
 		}
+		MigrateLegacyFrameMixerSetting(&settings, &placebo_settings, nullptr, true);
 		SetCurrentProfile(std::move(profile));
 	}
 	else
@@ -282,6 +380,7 @@ void Settings::ImportSettings(QString filepath)
 		{
 			profile_settings.setValue( *i, settings_backup.value( *i ) );
 		}
+		MigrateLegacyFrameMixerSetting(&profile_settings, &placebo_settings, nullptr, true);
 		SetCurrentProfile(std::move(profile));
 	}
 }
@@ -295,6 +394,7 @@ void Settings::ImportPlaceboSettings(QString filepath)
 	{
 		placebo_settings.setValue( *i, settings_backup.value( *i ) );
 	}
+	MigrateLegacyFrameMixerSetting(&settings, &placebo_settings, nullptr, true);
 }
 
 uint32_t Settings::GetLogLevelMask()
@@ -502,6 +602,13 @@ static const QMap<ChiakiCodec, QString> codecs = {
 static const ChiakiCodec codec_default_ps5 = CHIAKI_CODEC_H265;
 static const ChiakiCodec codec_default_ps4 = CHIAKI_CODEC_H264;
 
+static ChiakiCodec clampCodecForBackend(RenderBackend backend, ChiakiCodec codec)
+{
+	if (backend == RenderBackend::OpenGL && codec == CHIAKI_CODEC_H265_HDR)
+		return CHIAKI_CODEC_H265;
+	return codec;
+}
+
 ChiakiCodec Settings::GetCodecPS4() const
 {
 	auto v = settings.value("settings/codec_ps4", codecs[codec_default_ps4]).toString();
@@ -513,14 +620,14 @@ ChiakiCodec Settings::GetCodecLocalPS5() const
 {
 	auto v = settings.value("settings/codec_local_ps5", codecs[codec_default_ps5]).toString();
 	auto codec = codecs.key(v, codec_default_ps5);
-	return codec;
+	return clampCodecForBackend(GetRenderBackend(), codec);
 }
 
 ChiakiCodec Settings::GetCodecRemotePS5() const
 {
 	auto v = settings.value("settings/codec_remote_ps5", codecs[codec_default_ps5]).toString();
 	auto codec = codecs.key(v, codec_default_ps5);
-	return codec;
+	return clampCodecForBackend(GetRenderBackend(), codec);
 }
 
 void Settings::SetCodecPS4(ChiakiCodec codec)
@@ -574,6 +681,8 @@ static const QMap<PlaceboPreset, QString> placebo_preset_values = {
 	{ PlaceboPreset::Fast, "fast" },
 	{ PlaceboPreset::Default, "default" },
 	{ PlaceboPreset::HighQuality, "high_quality" },
+	{ PlaceboPreset::HighQualitySpatial, "high_quality_spatial" },
+	{ PlaceboPreset::HighQualityAdvancedSpatial, "high_quality_advanced_spatial" },
 	{ PlaceboPreset::Custom, "custom" }
 };
 
@@ -590,6 +699,35 @@ void Settings::SetPlaceboPreset(PlaceboPreset preset)
 	settings.setValue("settings/placebo_preset", placebo_preset_values[preset]);
 }
 
+static const QMap<RenderBackend, QString> render_backend_values = {
+	{ RenderBackend::Vulkan, "vulkan" },
+	{ RenderBackend::OpenGL, "opengl" },
+};
+
+static const RenderBackend render_backend_default = RenderBackend::Vulkan;
+
+RenderBackend Settings::GetRenderBackend() const
+{
+	auto v = settings.value("settings/render_backend", render_backend_values[render_backend_default]).toString();
+	return render_backend_values.key(v, render_backend_default);
+}
+
+void Settings::SetRenderBackend(RenderBackend backend)
+{
+	if (GetRenderBackend() == backend)
+		 return;
+
+	settings.setValue("settings/render_backend",
+			    render_backend_values.value(backend, render_backend_values[render_backend_default]));
+}
+
+void Settings::Sync()
+{
+	settings.sync();
+	default_settings.sync();
+	placebo_settings.sync();
+}
+
 float Settings::GetZoomFactor() const
 {
 	return settings.value("settings/zoom_factor", -1).toFloat();
@@ -600,14 +738,18 @@ void Settings::SetZoomFactor(float factor)
 	settings.setValue("settings/zoom_factor", QString("%1").arg(factor, 0, 'f', 2));
 }
 
-float Settings::GetPacketLossMax() const
+float Settings::GetPacketLossReportedMax() const
 {
-	return settings.value("settings/packet_loss_max", 0.05).toFloat();
+	if (settings.contains("settings/packet_loss_reported_max"))
+		return settings.value("settings/packet_loss_reported_max").toFloat();
+	if (settings.contains("settings/packet_loss_max"))
+		return settings.value("settings/packet_loss_max").toFloat();
+	return 0.05f;
 }
 
-void Settings::SetPacketLossMax(float packet_loss_max)
+void Settings::SetPacketLossReportedMax(float reported_max)
 {
-	settings.setValue("settings/packet_loss_max", QString("%1").arg(packet_loss_max, 0, 'f', 2));
+	settings.setValue("settings/packet_loss_reported_max", QString("%1").arg(reported_max, 0, 'f', 2));
 }
 
 static const QMap<WindowType, QString> window_type_values = {
@@ -621,8 +763,8 @@ static const QMap<WindowType, QString> window_type_values = {
 
 WindowType Settings::GetWindowType() const
 {
-	auto v = settings.value("settings/window_type", window_type_values[WindowType::SelectedResolution]).toString();
-	return window_type_values.key(v, WindowType::SelectedResolution);
+	auto v = settings.value("settings/window_type", window_type_values[WindowType::Fullscreen]).toString();
+	return window_type_values.key(v, WindowType::Fullscreen);
 }
 
 void Settings::SetWindowType(WindowType type)
@@ -720,6 +862,40 @@ unsigned int Settings::GetWifiDroppedNotif() const
 void Settings::SetWifiDroppedNotif(unsigned int percent)
 {
 	settings.setValue("settings/wifi_dropped_notif_percent", percent);
+}
+
+bool Settings::GetPortGuessingEnabled() const
+{
+	return settings.value("settings/port_guessing_enabled", false).toBool();
+}
+
+void Settings::SetPortGuessingEnabled(bool enabled)
+{
+	settings.setValue("settings/port_guessing_enabled", enabled);
+}
+
+int Settings::GetPortGuessCount() const
+{
+	return settings.value("settings/port_guessing_count", PORT_GUESS_COUNT_DEFAULT).toInt();
+}
+
+void Settings::SetPortGuessCount(int count)
+{
+	if(count < 0)
+		count = 0;
+	settings.setValue("settings/port_guessing_count", count);
+}
+
+int Settings::GetPortGuessSocketCount() const
+{
+	return settings.value("settings/port_guessing_socket_count", PORT_GUESS_SOCKS_DEFAULT).toInt();
+}
+
+void Settings::SetPortGuessSocketCount(int count)
+{
+	if(count < 0)
+		count = 0;
+	settings.setValue("settings/port_guessing_socket_count", count);
 }
 
 #if CHIAKI_GUI_ENABLE_SPEEX
@@ -1051,9 +1227,12 @@ static const QMap<PlaceboUpscaler, QString> placebo_upscaler_values = {
 	{ PlaceboUpscaler::EwaLanczos, "ewa_lanczos" },
 	{ PlaceboUpscaler::EwaLanczosSharp, "ewa_lanczossharp" },
 	{ PlaceboUpscaler::EwaLanczos4Sharpest, "ewa_lanczos4sharpest" },
+	{ PlaceboUpscaler::FSR, "fsr" },
+	{ PlaceboUpscaler::FSRCNNX8, "fsrcnnx_x2_8_0_4_1" },
+	{ PlaceboUpscaler::FSRCNNX16, "fsrcnnx_x2_16_0_4_1" },
 };
 
-static const PlaceboUpscaler placebo_upscaler_default = PlaceboUpscaler::Lanczos;
+static const PlaceboUpscaler placebo_upscaler_default = PlaceboUpscaler::EwaLanczosSharp;
 
 PlaceboUpscaler Settings::GetPlaceboUpscaler() const
 {
@@ -1117,25 +1296,69 @@ void Settings::SetPlaceboPlaneDownscaler(PlaceboDownscaler downscaler)
 	placebo_settings.setValue("placebo_settings/plane_downscaler", placebo_downscaler_values[downscaler]);
 }
 
-static const QMap<PlaceboFrameMixer, QString> placebo_frame_mixer_values = {
-	{ PlaceboFrameMixer::None, "none" },
-	{ PlaceboFrameMixer::Oversample, "oversample" },
-	{ PlaceboFrameMixer::Hermite, "hermite" },
-	{ PlaceboFrameMixer::Linear, "linear" },
-	{ PlaceboFrameMixer::Cubic, "cubic" },
-};
-
-static const PlaceboFrameMixer placebo_frame_mixer_default = PlaceboFrameMixer::Oversample;
-
 PlaceboFrameMixer Settings::GetPlaceboFrameMixer() const
 {
-	auto v = placebo_settings.value("placebo_settings/frame_mixer", placebo_frame_mixer_values[placebo_frame_mixer_default]).toString();
-	return placebo_frame_mixer_values.key(v, placebo_frame_mixer_default);
+	auto v = settings.value(frame_mixer_key, placebo_frame_mixer_values[placebo_frame_mixer_default]).toString().toLower();
+	return placebo_frame_mixer_lookup.value(v, placebo_frame_mixer_default);
 }
 
 void Settings::SetPlaceboFrameMixer(PlaceboFrameMixer frame_mixer)
 {
-	placebo_settings.setValue("placebo_settings/frame_mixer", placebo_frame_mixer_values[frame_mixer]);
+	settings.setValue(frame_mixer_key, placebo_frame_mixer_values[frame_mixer]);
+}
+
+bool Settings::GetPlaceboDeinterlaceEnabled() const
+{
+	QString value = placebo_settings.value("placebo_settings/deinterlace", "no").toString().toLower();
+	return value == "yes";
+}
+
+void Settings::SetPlaceboDeinterlaceEnabled(bool enabled)
+{
+	placebo_settings.setValue("placebo_settings/deinterlace", enabled ? "yes" : "no");
+}
+
+PlaceboDeinterlacePreset Settings::GetPlaceboDeinterlacePreset() const
+{
+	auto v = placebo_settings.value("placebo_settings/deinterlace_preset", placebo_deinterlace_preset_values[placebo_deinterlace_preset_default]).toString();
+	return placebo_deinterlace_preset_lookup.value(v, placebo_deinterlace_preset_default);
+}
+
+void Settings::SetPlaceboDeinterlacePreset(PlaceboDeinterlacePreset preset)
+{
+	placebo_settings.setValue("placebo_settings/deinterlace_preset", placebo_deinterlace_preset_values[preset]);
+}
+
+PlaceboDeinterlaceAlgorithm Settings::GetPlaceboDeinterlaceAlgorithm() const
+{
+	auto v = placebo_settings.value("placebo_settings/deinterlace_algo", placebo_deinterlace_algo_values[placebo_deinterlace_algo_default]).toString();
+	return placebo_deinterlace_algo_lookup.value(v, placebo_deinterlace_algo_default);
+}
+
+void Settings::SetPlaceboDeinterlaceAlgorithm(PlaceboDeinterlaceAlgorithm algorithm)
+{
+	placebo_settings.setValue("placebo_settings/deinterlace_algo", placebo_deinterlace_algo_values[algorithm]);
+}
+
+bool Settings::GetPlaceboDeinterlaceSkipSpatial() const
+{
+	QString value = placebo_settings.value("placebo_settings/deinterlace_skip_spatial", "no").toString().toLower();
+	return value == "yes";
+}
+
+void Settings::SetPlaceboDeinterlaceSkipSpatial(bool skip)
+{
+	placebo_settings.setValue("placebo_settings/deinterlace_skip_spatial", skip ? "yes" : "no");
+}
+
+QString Settings::GetPlaceboDeinterlacePresetValue() const
+{
+	return placebo_settings.value("placebo_settings/deinterlace_preset", placebo_deinterlace_preset_values[placebo_deinterlace_preset_default]).toString();
+}
+
+QString Settings::GetPlaceboDeinterlaceAlgorithmValue() const
+{
+	return placebo_settings.value("placebo_settings/deinterlace_algo", placebo_deinterlace_algo_values[placebo_deinterlace_algo_default]).toString();
 }
 
 float Settings::GetPlaceboAntiringingStrength() const
@@ -1161,10 +1384,7 @@ bool Settings::GetPlaceboDebandEnabled() const
 
 void Settings::SetPlaceboDebandEnabled(bool enabled)
 {
-	if(enabled)
-		placebo_settings.setValue("placebo_settings/deband", "yes");
-	else
-		placebo_settings.setValue("placebo_settings/inverse_tone_mapping", "no");
+	placebo_settings.setValue("placebo_settings/deband", enabled ? "yes" : "no");
 }
 
 static const QMap<PlaceboDebandPreset, QString> placebo_deband_preset_values = {

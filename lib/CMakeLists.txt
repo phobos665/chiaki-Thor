@@ -85,14 +85,21 @@ set(SOURCE_FILES
 		src/opusencoder.c
 		src/orientation.c
 		src/bitstream.c
+		src/aia.c
+		src/aia.h
 		src/remote/holepunch.c
 		src/remote/rudp.c
 		src/remote/rudpsendbuffer.c)
+
+if(NOT CHIAKI_LIB_ENABLE_MBEDTLS)
+	list(APPEND SOURCE_FILES src/aia_openssl.c)
+endif()
 
 if(CHIAKI_ENABLE_FFMPEG_DECODER)
 	list(APPEND HEADER_FILES include/chiaki/ffmpegdecoder.h)
 	list(APPEND SOURCE_FILES src/ffmpegdecoder.c)
 endif()
+set(CHIAKI_LIB_ENABLE_FFMPEG_DECODER "${CHIAKI_ENABLE_FFMPEG_DECODER}")
 set(CHIAKI_LIB_ENABLE_PI_DECODER "${CHIAKI_ENABLE_FFMPEG_DECODER}")
 
 if(CHIAKI_ENABLE_PI_DECODER)
@@ -111,6 +118,9 @@ if(CHIAKI_LIB_ENABLE_OPUS)
 endif()
 
 add_library(chiaki-lib ${HEADER_FILES} ${SOURCE_FILES} ${CHIAKI_LIB_PROTO_SOURCE_FILES} ${CHIAKI_LIB_PROTO_HEADER_FILES})
+if(WIN32 AND NOT CHIAKI_USE_SYSTEM_CURL AND NOT CHIAKI_LIB_ENABLE_MBEDTLS)
+	target_compile_definitions(chiaki-lib PRIVATE CHIAKI_CURL_SCHANNEL_AIA=1)
+endif()
 configure_file(config.h.in include/chiaki/config.h)
 target_include_directories(chiaki-lib PUBLIC "${CMAKE_CURRENT_BINARY_DIR}/include")
 
@@ -123,9 +133,12 @@ set_target_properties(chiaki-lib PROPERTIES OUTPUT_NAME chiaki)
 
 if(WIN32)
 	target_link_libraries(chiaki-lib wsock32 ws2_32 bcrypt iphlpapi)
+	if(NOT CHIAKI_LIB_ENABLE_MBEDTLS)
+		target_link_libraries(chiaki-lib crypt32)
+	endif()
 endif()
 
-if(APPLE)
+if(APPLE AND NOT IOS AND NOT TVOS)
 	target_link_libraries(chiaki-lib "-framework CoreServices")
 endif()
 
@@ -134,20 +147,14 @@ target_include_directories(chiaki-lib PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/includ
 find_package(Threads REQUIRED)
 target_link_libraries(chiaki-lib Threads::Threads)
 
-target_link_libraries(chiaki-lib CURL::libcurl)
-
-# json-c and miniupnpc are always needed since RUDP functions are called from session.c/ctrl.c
-if (CHIAKI_IS_SWITCH)
+if(CHIAKI_LIB_JSONC_EXTERNAL_PROJECT)
+	target_link_libraries(chiaki-lib json-c)
+	target_include_directories(chiaki-lib PRIVATE "${JSONC_PREFIX_INCLUDE_DIR}")
+	target_include_directories(chiaki-lib PRIVATE "${json-c_BINARY_DIR}")
+elseif(CHIAKI_IS_SWITCH)
 	find_library(JSONC_LIB json-c ${PORTLIBS}/lib)
 	target_link_libraries(chiaki-lib ${JSONC_LIB})
-	target_include_directories(chiaki-lib PUBLIC "${PORTLIBS}/include")
-elseif(CHIAKI_ENABLE_ANDROID OR NOT CHIAKI_USE_SYSTEM_JSON_C)
-	# For Android, use the bundled json-c from third-party
-	target_link_libraries(chiaki-lib json-c)
-	# Point directly to json-c header directory
-	target_include_directories(chiaki-lib PRIVATE 
-		"${CMAKE_SOURCE_DIR}/third-party/json-c"
-		"${CMAKE_BINARY_DIR}/third-party/json-c")
+	target_include_directories(chiaki-lib PUBLIC "${PORTLIBS}/include/json-c")
 else()
 	find_package(PkgConfig REQUIRED)
 	pkg_search_module(json-c REQUIRED json-c IMPORTED_TARGET)
@@ -155,20 +162,30 @@ else()
 	target_link_libraries(chiaki-lib PkgConfig::json-c)
 endif()
 
-if (CHIAKI_IS_SWITCH)
-	find_package(PkgConfig REQUIRED)
-	pkg_search_module(MINIUPNPC REQUIRED miniupnpc IMPORTED_TARGET)
-	target_link_libraries(chiaki-lib PkgConfig::MINIUPNPC)
-elseif(CHIAKI_ENABLE_ANDROID OR NOT CHIAKI_USE_SYSTEM_MINIUPNPC)
-	# For Android, use the bundled miniupnpc from third-party
+if(CHIAKI_LIB_MINIUPNPC_EXTERNAL_PROJECT)
 	target_link_libraries(chiaki-lib libminiupnpc-static)
-	# Point directly to miniupnpc include directory
-	target_include_directories(chiaki-lib PRIVATE "${CMAKE_SOURCE_DIR}/third-party/miniupnpc/miniupnpc/include")
+	target_include_directories(chiaki-lib PRIVATE "${MINIUPNPC_PREFIX_INCLUDE_DIR}")
 else()
 	find_package(PkgConfig REQUIRED)
 	pkg_search_module(MINIUPNPC REQUIRED miniupnpc IMPORTED_TARGET)
 	target_link_libraries(chiaki-lib PkgConfig::MINIUPNPC)
 endif()
+
+if(NOT CHIAKI_IS_SWITCH AND NOT CHIAKI_ENABLE_ANDROID)
+	find_program(PKG_CONFIG_EXECUTABLE pkg-config)
+	if(PKG_CONFIG_EXECUTABLE)
+		pkg_search_module(LIBEVENT libevent QUIET IMPORTED_TARGET)
+	endif()
+	if(TARGET PkgConfig::LIBEVENT)
+		target_link_libraries(chiaki-lib PkgConfig::LIBEVENT)
+	else()
+		find_package(libevent REQUIRED)
+		target_include_directories(chiaki-lib PRIVATE ${LIBEVENT_INCLUDE_DIRS})
+		target_link_libraries(chiaki-lib ${LIBEVENT_LIBRARIES})
+	endif()
+endif()
+
+target_link_libraries(chiaki-lib CURL::libcurl)
 
 if(CHIAKI_LIB_ENABLE_MBEDTLS)
 	if(CHIAKI_LIB_MBEDTLS_EXTERNAL_PROJECT)

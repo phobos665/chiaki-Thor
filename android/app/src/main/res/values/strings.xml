@@ -98,6 +98,8 @@
     <!-- Controller Mapping -->
     <string name="preferences_controller_mapping_title">Controller Mapping</string>
     <string name="preferences_controller_mapping_summary">Remap controller inputs</string>
+    <string name="preferences_touchpad_fullscreen_enabled_title">Touchscreen as Touchpad</string>
+    <string name="preferences_touchpad_fullscreen_enabled_summary">Use the whole touchscreen as the controller touchpad, invisible over the stream. Tap the left or right side of the screen to click that side of the touchpad, drag to swipe, hold to keep it pressed. Toggle it during a stream with \"Touchpad only\".</string>
     <string name="preferences_controller_mapping_category_face_buttons">Face Buttons</string>
     <string name="preferences_controller_mapping_category_shoulder_buttons">Shoulder Buttons</string>
     <string name="preferences_controller_mapping_category_stick_buttons">Stick Buttons</string>
@@ -116,7 +118,17 @@
     <string name="preferences_button_options_title">Options</string>
     <string name="preferences_button_share_title">Share</string>
     <string name="preferences_button_ps_title">PS Button</string>
-    <string name="preferences_button_touchpad_title">Touchpad Click</string>
+    <string name="preferences_button_touchpad_title">Touchpad Click (Center)</string>
+    <string name="preferences_button_touchpad_left_title">Touchpad Click (Left)</string>
+    <string name="preferences_button_touchpad_right_title">Touchpad Click (Right)</string>
+    <string name="preferences_button_touchpad_top_title">Touchpad Click (Top)</string>
+    <string name="preferences_button_touchpad_bottom_title">Touchpad Click (Bottom)</string>
+    <string name="preferences_button_touchpad_swipe_up_title">Touchpad Swipe Up</string>
+    <string name="preferences_button_touchpad_swipe_down_title">Touchpad Swipe Down</string>
+    <string name="preferences_button_touchpad_swipe_left_title">Touchpad Swipe Left</string>
+    <string name="preferences_button_touchpad_swipe_right_title">Touchpad Swipe Right</string>
+    <string name="preferences_controller_mapping_category_touchpad">Touchpad</string>
+    <string name="preferences_controller_mapping_touchpad_info">Some games only react to a press on one side of the touchpad (e.g. GTA Vice City uses the left and right sides). Map a button to the side the game needs.</string>
     <string name="preferences_button_mapping_dialog_title">Map %s Button</string>
     <string name="preferences_button_mapping_dialog_message">Press any button on your controller to map it</string>
     <string name="preferences_button_mapping_none">Not mapped</string>
@@ -140,11 +152,14 @@
     <string name="registered_hosts_empty_info">No Consoles registered.</string>
     <string name="display_hosts_empty_discovery_off_info">No consoles added yet.\nEnable Discovery to automatically find consoles on your local network.</string>
     <string name="display_hosts_empty_discovery_on_info">No consoles added or discovered.</string>
+    <string name="stream_on_screen_controls">On-Screen Controls</string>
+    <string name="stream_touchpad_only">Touchpad only</string>
 
     <!-- Don't localize these -->
     <string name="preferences_discovery_enabled_key">discovery_enabled</string>
     <string name="preferences_on_screen_controls_enabled_key">on_screen_controls_enabled</string>
     <string name="preferences_touchpad_only_enabled_key">touchpad_only_enabled</string>
+    <string name="preferences_touchpad_fullscreen_enabled_key">touchpad_fullscreen_enabled</string>
     <string name="preferences_rumble_enabled_key">rumble_enabled</string>
     <string name="preferences_motion_enabled_key">motion_enabled</string>
     <string name="preferences_button_haptic_enabled_key">button_haptic_enabled</string>

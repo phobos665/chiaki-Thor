@@ -3,9 +3,8 @@
 package com.metallic.chiaki.common
 
 import androidx.room.*
-import io.reactivex.Completable
-import io.reactivex.Flowable
-import io.reactivex.Single
+import androidx.room.ForeignKey.Companion.SET_NULL
+import kotlinx.coroutines.flow.Flow
 
 @Entity(tableName = "manual_host",
 	foreignKeys = [
@@ -13,7 +12,7 @@ import io.reactivex.Single
 		entity = RegisteredHost::class,
 		parentColumns = ["id"],
 		childColumns = ["registered_host"],
-		onDelete = ForeignKey.SET_NULL
+		onDelete = SET_NULL
 	)
 ])
 data class ManualHost(
@@ -31,7 +30,7 @@ data class ManualHostAndRegisteredHost(
 interface ManualHostDao
 {
 	@Query("SELECT * FROM manual_host WHERE id = :id")
-	fun getById(id: Long): Single<ManualHost>
+	suspend fun getById(id: Long): ManualHost
 
 	@Query("""SELECT
 			manual_host.id as manual_host_id,
@@ -39,20 +38,20 @@ interface ManualHostDao
 			manual_host.registered_host as manual_host_registered_host,
 			registered_host.*
 		FROM manual_host LEFT OUTER JOIN registered_host ON manual_host.registered_host = registered_host.id WHERE manual_host.id = :id""")
-	fun getByIdWithRegisteredHost(id: Long): Single<ManualHostAndRegisteredHost>
+	suspend fun getByIdWithRegisteredHost(id: Long): ManualHostAndRegisteredHost
 
 	@Query("SELECT * FROM manual_host")
-	fun getAll(): Flowable<List<ManualHost>>
+	fun getAll(): Flow<List<ManualHost>>
 
 	@Query("UPDATE manual_host SET registered_host = :registeredHostId WHERE id = :manualHostId")
-	fun assignRegisteredHost(manualHostId: Long, registeredHostId: Long?): Completable
+	suspend fun assignRegisteredHost(manualHostId: Long, registeredHostId: Long?)
 
 	@Insert
-	fun insert(host: ManualHost): Completable
+	suspend fun insert(host: ManualHost)
 
 	@Delete
-	fun delete(host: ManualHost): Completable
+	suspend fun delete(host: ManualHost)
 
 	@Update
-	fun update(host: ManualHost): Completable
+	suspend fun update(host: ManualHost)
 }

@@ -23,6 +23,7 @@
 #include <QWebEngineCookieStore>
 #endif
 #include <QUrlQuery>
+#include <QMetaObject>
 #include <QtGlobal>
 #include <QGuiApplication>
 #include <QPixmap>
@@ -30,12 +31,194 @@
 #include <QProcessEnvironment>
 #include <QDesktopServices>
 #include <QtConcurrent>
+#include <QTimer>
+
+extern "C" {
+#include <chiaki/time.h>
+#include <libavcodec/avcodec.h>
+#include <libavutil/pixdesc.h>
+#include <libavutil/pixfmt.h>
+}
+
+static bool detailedVerboseTelemetryEnabled()
+{
+    return qEnvironmentVariableIntValue("CHIAKI_VERBOSE_LOG_NOISE") == 1;
+}
+
+#define CHIAKI_NOISY_DEBUG() if (!detailedVerboseTelemetryEnabled()) {} else qCDebug(chiakiGui)
+
+static void logDecoderDeliveryStats(qint64 now_us, int32_t frames_lost, bool recovered)
+{
+    static qint64 last_sample_us = 0;
+    static qint64 last_log_us = 0;
+    static qint64 min_interval_us = 0;
+    static qint64 max_interval_us = 0;
+    static qint64 sum_interval_us = 0;
+    static int samples = 0;
+    static int lost_samples = 0;
+    static int recovered_samples = 0;
+
+    if (frames_lost > 0)
+        lost_samples += frames_lost;
+    if (recovered)
+        recovered_samples++;
+
+    if (last_sample_us != 0) {
+        const qint64 interval_us = now_us - last_sample_us;
+        if (min_interval_us == 0 || interval_us < min_interval_us)
+            min_interval_us = interval_us;
+        if (interval_us > max_interval_us)
+            max_interval_us = interval_us;
+        sum_interval_us += interval_us;
+        samples++;
+    }
+    last_sample_us = now_us;
+
+    if (last_log_us == 0)
+        last_log_us = now_us;
+    else if (now_us - last_log_us >= 1000000 && samples > 0) {
+        CHIAKI_NOISY_DEBUG().nospace()
+            << "[decode] arrival interval_us_min=" << min_interval_us
+            << " interval_us_max=" << max_interval_us
+            << " interval_us_avg=" << (sum_interval_us / samples)
+            << " frames_lost=" << lost_samples
+            << " recovered=" << recovered_samples
+            << " samples=" << samples;
+        last_log_us = now_us;
+        min_interval_us = 0;
+        max_interval_us = 0;
+        sum_interval_us = 0;
+        samples = 0;
+        lost_samples = 0;
+        recovered_samples = 0;
+    }
+}
+
+static void logDecoderHandoffStats(qint64 now_us, qint64 handoff_us, double pts)
+{
+    static qint64 last_log_us = 0;
+    static qint64 min_handoff_us = 0;
+    static qint64 max_handoff_us = 0;
+    static qint64 sum_handoff_us = 0;
+    static int samples = 0;
+
+    if (handoff_us < 0)
+        handoff_us = 0;
+    if (handoff_us >= 12000) {
+        CHIAKI_NOISY_DEBUG().nospace()
+            << "[decode] handoff_outlier_us=" << handoff_us
+            << " pts=" << pts;
+    }
+    if (min_handoff_us == 0 || handoff_us < min_handoff_us)
+        min_handoff_us = handoff_us;
+    if (handoff_us > max_handoff_us)
+        max_handoff_us = handoff_us;
+    sum_handoff_us += handoff_us;
+    samples++;
+
+    if (last_log_us == 0)
+        last_log_us = now_us;
+    else if (now_us - last_log_us >= 1000000 && samples > 0) {
+        CHIAKI_NOISY_DEBUG().nospace()
+            << "[decode] handoff_us_min=" << min_handoff_us
+            << " handoff_us_max=" << max_handoff_us
+            << " handoff_us_avg=" << (sum_handoff_us / samples)
+            << " pts=" << pts
+            << " samples=" << samples;
+        last_log_us = now_us;
+        min_handoff_us = 0;
+        max_handoff_us = 0;
+        sum_handoff_us = 0;
+        samples = 0;
+    }
+}
+
+static void logDecoderFramePtsStats(qint64 now_us, double pts, float duration)
+{
+    static qint64 last_log_us = 0;
+    static double last_pts = -1.0;
+    static qint64 min_interval_us = 0;
+    static qint64 max_interval_us = 0;
+    static qint64 sum_interval_us = 0;
+    static qint64 min_duration_us = 0;
+    static qint64 max_duration_us = 0;
+    static qint64 sum_duration_us = 0;
+    static int samples = 0;
+
+    if (last_pts >= 0.0) {
+        const qint64 interval_us = static_cast<qint64>((pts - last_pts) * 1000000.0 + 0.5);
+        if (min_interval_us == 0 || interval_us < min_interval_us)
+            min_interval_us = interval_us;
+        if (interval_us > max_interval_us)
+            max_interval_us = interval_us;
+        sum_interval_us += interval_us;
+        samples++;
+    }
+    last_pts = pts;
+
+    const qint64 duration_us = static_cast<qint64>(duration * 1000000.0 + 0.5);
+    if (min_duration_us == 0 || duration_us < min_duration_us)
+        min_duration_us = duration_us;
+    if (duration_us > max_duration_us)
+        max_duration_us = duration_us;
+    sum_duration_us += duration_us;
+
+    if (last_log_us == 0)
+        last_log_us = now_us;
+    else if (now_us - last_log_us >= 1000000 && samples > 0) {
+        CHIAKI_NOISY_DEBUG().nospace()
+            << "[decode] pts interval_us_min=" << min_interval_us
+            << " interval_us_max=" << max_interval_us
+            << " interval_us_avg=" << (sum_interval_us / samples)
+            << " duration_us_min=" << min_duration_us
+            << " duration_us_max=" << max_duration_us
+            << " duration_us_avg=" << (sum_duration_us / samples)
+            << " samples=" << samples;
+        last_log_us = now_us;
+        min_interval_us = 0;
+        max_interval_us = 0;
+        sum_interval_us = 0;
+        min_duration_us = 0;
+        max_duration_us = 0;
+        sum_duration_us = 0;
+        samples = 0;
+    }
+}
+
+static inline bool frame_has_planes(const AVFrame *frame)
+{
+    if (!frame)
+        return false;
+    if (frame->hw_frames_ctx)
+        return true; // zero copy frames still map via hw context
+    const int planes = av_pix_fmt_count_planes(static_cast<AVPixelFormat>(frame->format));
+    return frame->data[0] && planes > 0;
+}
+
+static bool frame_can_use_direct_render(const AVFrame *frame, bool use_opengl_renderer)
+{
+    if (!frame || !frame->hw_frames_ctx)
+        return true;
+
+    switch (frame->format) {
+    case AV_PIX_FMT_VULKAN:
+        return true;
+#ifdef Q_OS_LINUX
+    case AV_PIX_FMT_VAAPI:
+        return !use_opengl_renderer;
+#endif
+    default:
+        return false;
+    }
+}
 
 #define PSN_DEVICES_TRIES 2
 #define MAX_PSN_RECONNECT_TRIES 6
 #define PSN_INTERNET_WAIT_SECONDS 5
 #define WAKEUP_PSN_IGNORE_SECONDS 10
 #define WAKEUP_WAIT_SECONDS 25
+// A wakeup is one UDP packet, so it is resent this often while a session waits for the console to wake
+#define WAKEUP_RESEND_MS 1000
 static QMutex chiaki_log_mutex;
 static ChiakiLog *chiaki_log_ctx = nullptr;
 static QtMessageHandler qt_msg_handler = nullptr;
@@ -130,6 +313,16 @@ QmlBackend::QmlBackend(Settings *settings, QmlMainWindow *window)
     setConnectState(PsnConnectState::NotStarted);
     connect(settings_qml, &QmlSettings::audioVolumeChanged, this, &QmlBackend::updateAudioVolume);
     connect(settings_qml, &QmlSettings::placeboChanged, window, &QmlMainWindow::updatePlacebo);
+        connect(settings_qml,
+            &QmlSettings::vSyncEnabledChanged,
+            window,
+            &QmlMainWindow::updateVSync,
+            Qt::QueuedConnection);
+    connect(settings_qml,
+            &QmlSettings::vulkanDeferredSwapChanged,
+            window,
+            &QmlMainWindow::updateVulkanDeferredSwap,
+            Qt::QueuedConnection);
     connect(settings_qml, &QmlSettings::streamMenuEnabledChanged, this, &QmlBackend::updateStreamShortcut);
     connect(settings_qml, &QmlSettings::streamMenuShortcut1Changed, this, &QmlBackend::updateStreamShortcut);
     connect(settings_qml, &QmlSettings::streamMenuShortcut2Changed, this, &QmlBackend::updateStreamShortcut);
@@ -145,6 +338,7 @@ QmlBackend::QmlBackend(Settings *settings, QmlMainWindow *window)
     connect(ControllerManager::GetInstance(), &ControllerManager::AvailableControllersUpdated, this, &QmlBackend::updateControllers);
     connect(settings_qml, &QmlSettings::allowJoystickBackgroundEventsChanged, this, &QmlBackend::setAllowJoystickBackgroundEvents);
     connect(window, &QmlMainWindow::activeChanged, this, &QmlBackend::setIsAppActive);
+    connect(this, &QmlBackend::sessionChanged, this, &QmlBackend::setIsAppActive);
     setAllowJoystickBackgroundEvents();
     setIsAppActive();
     ControllerManager::GetInstance()->SetIsAppActive(window->isActive());
@@ -160,6 +354,8 @@ QmlBackend::QmlBackend(Settings *settings, QmlMainWindow *window)
     psn_reconnect_timer = new QTimer(this);
     wakeup_start_timer = new QTimer(this);
     wakeup_start_timer->setSingleShot(true);
+    wakeup_resend_timer = new QTimer(this);
+    wakeup_resend_timer->setInterval(WAKEUP_RESEND_MS);
     if(autoConnect() && !auto_connect_nickname.isEmpty())
     {
         connect(psn_auto_connect_timer, &QTimer::timeout, this, [this]
@@ -220,6 +416,23 @@ QmlBackend::QmlBackend(Settings *settings, QmlMainWindow *window)
     {
         emit wakeupStartFailed();
     });
+    connect(wakeup_resend_timer, &QTimer::timeout, this, [this]
+    {
+        // stop once the console woke up, the wait was cancelled or it timed out
+        if(!wakeup_start || !wakeup_start_timer->isActive())
+        {
+            wakeup_resend_timer->stop();
+            return;
+        }
+        // the console this session is waiting for, not whichever was woken last
+        if(session_info.host.isEmpty())
+            return;
+        try {
+            discovery_manager.SendWakeup(session_info.host, session_info.regist_key, chiaki_target_is_ps5(session_info.target));
+        } catch (const Exception &e) {
+            qCWarning(chiakiGui) << "Failed to resend Wakeup packet:" << e.what();
+        }
+    });
     psn_auto_connect_timer->start(PSN_INTERNET_WAIT_SECONDS * 1000);
     sleep_inhibit = new SystemdInhibit(QGuiApplication::applicationName(), tr("Remote Play session"), "sleep", "delay", this);
     connect(sleep_inhibit, &SystemdInhibit::sleep, this, &QmlBackend::goToSleep);
@@ -237,16 +450,63 @@ QmlBackend::QmlBackend(Settings *settings, QmlMainWindow *window)
     refreshPsnToken();
 }
 
+bool QmlBackend::prepareFrameForPresentation(ChiakiFfmpegFrame &frame, bool use_opengl_renderer)
+{
+    if (!frame.frame)
+        return false;
+
+    if (frame.frame->format == AV_PIX_FMT_NONE)
+        return false;
+
+    if (!frame.frame->hw_frames_ctx)
+        return frame_has_planes(frame.frame);
+
+    const bool direct_render = !disable_zero_copy && frame_can_use_direct_render(frame.frame, use_opengl_renderer);
+    if (direct_render)
+        return frame_has_planes(frame.frame);
+
+    const int format = frame.frame->format;
+    {
+        QMutexLocker locker(&hw_transfer_state_mutex);
+        if (!logged_hw_transfer_formats.contains(format)) {
+            logged_hw_transfer_formats.insert(format);
+            const char *format_name = av_get_pix_fmt_name(static_cast<AVPixelFormat>(format));
+            qCInfo(chiakiGui) << "Transferring hardware-decoded frames to software for presentation:"
+                              << (format_name ? format_name : "unknown");
+        }
+    }
+
+    AVFrame *sw_frame = av_frame_alloc();
+    if (!sw_frame)
+        return false;
+
+    if (av_hwframe_transfer_data(sw_frame, frame.frame, 0) < 0) {
+        bool should_log_failure = false;
+        {
+            QMutexLocker locker(&hw_transfer_state_mutex);
+            if (!logged_hw_transfer_failures.contains(format)) {
+                logged_hw_transfer_failures.insert(format);
+                should_log_failure = true;
+            }
+        }
+        if (should_log_failure) {
+            const char *format_name = av_get_pix_fmt_name(static_cast<AVPixelFormat>(format));
+            qCWarning(chiakiGui) << "Failed to transfer hardware frame for presentation:"
+                                 << (format_name ? format_name : "unknown");
+        }
+        av_frame_free(&sw_frame);
+        return false;
+    }
+
+    av_frame_copy_props(sw_frame, frame.frame);
+    av_frame_free(&frame.frame);
+    frame.frame = sw_frame;
+    return frame_has_planes(frame.frame);
+}
+
 QmlBackend::~QmlBackend()
 {
-    if(session)
-    {
-        chiaki_log_mutex.lock();
-        chiaki_log_ctx = nullptr;
-        chiaki_log_mutex.unlock();
-        session->deleteLater();
-        session = nullptr;
-    }
+    teardownSession();
 #ifdef CHIAKI_HAVE_WEBENGINE
     if(request_interceptor)
         request_interceptor->deleteLater();
@@ -256,6 +516,34 @@ QmlBackend::~QmlBackend()
     frame_thread->parent()->deleteLater();
     psn_connection_thread.quit();
     psn_connection_thread.wait();
+}
+
+void QmlBackend::teardownSession()
+{
+    if (!session)
+        return;
+
+    chiaki_log_mutex.lock();
+    chiaki_log_ctx = nullptr;
+    chiaki_log_mutex.unlock();
+
+    // 1) Stop any new signal deliveries from the session, most importantly the
+    //    frame-thread FfmpegFrameAvailable handler.
+    session->disconnect();
+
+    // 2) Drain the frame thread's already-queued lambdas. QMetaObject::invoke
+    //    queues this barrier *after* any in-flight FfmpegFrameAvailable call, so
+    //    blocking until it runs guarantees no handler still touches `session`
+    //    before we schedule its deletion below. Without this, deleteLater's
+    //    asynchronous free races the frame thread reading `session`, which is the
+    //    use-after-free crash in session->GetFfmpegDecoder().
+    if (QObject *frame_ctx = frame_thread ? frame_thread->parent() : nullptr) {
+        QMetaObject::invokeMethod(frame_ctx, []() {}, Qt::BlockingQueuedConnection);
+    }
+
+    // 3) Safe now: schedule the deferred delete and drop the member.
+    session->deleteLater();
+    session = nullptr;
 }
 
 QmlMainWindow *QmlBackend::qmlWindow() const
@@ -472,6 +760,16 @@ void QmlBackend::checkNickname(QString nickname)
 void QmlBackend::setConnectState(PsnConnectState connect_state)
 {
     psn_connect_state = connect_state;
+    if(connect_state == PsnConnectState::ConnectFailed)
+    {
+        if(!this->settings->GetGeometry().isEmpty())
+        {
+            window->setGeometry(this->settings->GetGeometry());
+            window->normalTime();
+        }
+        else
+            window->showMaximized();
+    }
     emit connectStateChanged();
 }
 
@@ -608,62 +906,59 @@ void QmlBackend::checkPsnConnection(const ChiakiErrorCode &err)
             break;
         case CHIAKI_ERR_HOST_DOWN:
             setConnectState(PsnConnectState::ConnectFailedStart);
-            if(session)
-            {
-                chiaki_log_mutex.lock();
-                chiaki_log_ctx = nullptr;
-                chiaki_log_mutex.unlock();
-                session->deleteLater();
-                session = nullptr;
-                setDiscoveryEnabled(true);
-            }
+            teardownSession();
+            setDiscoveryEnabled(true);
             break;
         case CHIAKI_ERR_HOST_UNREACH:
             setConnectState(PsnConnectState::ConnectFailedConsoleUnreachable);
-            if(session)
-            {
-                chiaki_log_mutex.lock();
-                chiaki_log_ctx = nullptr;
-                chiaki_log_mutex.unlock();
-                session->deleteLater();
-                session = nullptr;
-                setDiscoveryEnabled(true);
-            }
+            teardownSession();
+            setDiscoveryEnabled(true);
             break;
         default:
             setConnectState(PsnConnectState::ConnectFailed);
-            if(session)
-            {
-                chiaki_log_mutex.lock();
-                chiaki_log_ctx = nullptr;
-                chiaki_log_mutex.unlock();
-                session->deleteLater();
-                session = nullptr;
-                setDiscoveryEnabled(true);
-            }
+            teardownSession();
+            setDiscoveryEnabled(true);
             break;
     }
 }
 
 void QmlBackend::psnSessionStart()
 {
+    startSession(true);
+}
+
+void QmlBackend::startSession(bool emit_session_changed)
+{
+    if (window)
+        window->armVerbosePlaceboQuietWindow();
+
+    applyStartupWindowSizing();
+    if (emit_session_changed)
+        prepareStartupPresentation(true);
+
     try {
         session->Start();
     } catch (const Exception &e) {
-        chiaki_log_mutex.lock();
-        chiaki_log_ctx = nullptr;
-        chiaki_log_mutex.unlock();
-        session->deleteLater();
-        session = nullptr;
+        if (window) {
+            window->resetPlaceboQueue();
+            window->requestOverlayUpdate();
+        }
+        teardownSession();
+        emit sessionChanged(nullptr);
         emit error(tr("Stream failed"), tr("Failed to start Stream Session: %1").arg(e.what()));
         return;
     }
+
+    if (emit_session_changed)
+        emit sessionChanged(session);
 
     sleep_inhibit->inhibit();
 }
 
 void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
 {
+    pending_recovered_frame.storeRelaxed(0);
+
     if (autoConnect()) {
         auto_connect_mac = {};
         emit autoConnectChanged();
@@ -675,15 +970,84 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
     }
 
     session_info = connect_info;
+    window->setStreamMaxFPS(connect_info.video_profile.max_fps);
+    disable_zero_copy = !settings->GetUseZeroCopy();
+    {
+        QMutexLocker locker(&hw_transfer_state_mutex);
+        logged_hw_transfer_formats.clear();
+        logged_hw_transfer_failures.clear();
+    }
     QStringList availableDecoders = settings_qml->availableDecoders();
+    if (!session_info.hw_decoder.isEmpty()
+        && session_info.hw_decoder != "auto"
+        && session_info.hw_decoder != "none"
+        && !availableDecoders.contains(session_info.hw_decoder)) {
+        qCInfo(chiakiGui) << "Configured hw decoder" << session_info.hw_decoder
+                          << "is not currently available, falling back to auto";
+        session_info.hw_decoder = "auto";
+    }
+    bool use_opengl_renderer = window && window->runtimeRendererBackend() == static_cast<int>(RenderBackend::OpenGL);
+    bool prefer_cuda = window && window->nvidiaCard() && availableDecoders.contains("cuda");
+    auto fallbackVulkanDecoderForOpenGL = [&]() {
+        if (!use_opengl_renderer || session_info.hw_decoder != "vulkan")
+            return;
+
+        bool fallbackApplied = false;
+#if defined(Q_OS_LINUX)
+        if (prefer_cuda)
+        {
+            qCInfo(chiakiGui) << "Renderer backend is OpenGL, falling back from vulkan decoder to cuda";
+            session_info.hw_decoder = "cuda";
+            fallbackApplied = true;
+        }
+        else
+        if (availableDecoders.contains("vaapi"))
+        {
+            qCInfo(chiakiGui) << "Renderer backend is OpenGL, falling back from vulkan decoder to vaapi";
+            session_info.hw_decoder = "vaapi";
+            fallbackApplied = true;
+        }
+#elif defined(Q_OS_WIN)
+        if (prefer_cuda)
+        {
+            qCInfo(chiakiGui) << "Renderer backend is OpenGL, falling back from vulkan decoder to cuda";
+            session_info.hw_decoder = "cuda";
+            fallbackApplied = true;
+        }
+        else
+        if (availableDecoders.contains("d3d11va"))
+        {
+            qCInfo(chiakiGui) << "Renderer backend is OpenGL, falling back from vulkan decoder to d3d11va";
+            session_info.hw_decoder = "d3d11va";
+            fallbackApplied = true;
+        }
+#elif defined(Q_OS_MACOS)
+        if (availableDecoders.contains("videotoolbox"))
+        {
+            qCInfo(chiakiGui) << "Renderer backend is OpenGL, falling back from vulkan decoder to videotoolbox";
+            session_info.hw_decoder = "videotoolbox";
+            fallbackApplied = true;
+        }
+#endif
+        if (!fallbackApplied)
+        {
+            qCInfo(chiakiGui) << "Renderer backend is OpenGL, falling back from vulkan decoder to software decoder";
+            session_info.hw_decoder.clear();
+        }
+    };
     if(session_info.hw_decoder == "auto")
     {
         session_info.hw_decoder = QString();
 #if defined(Q_OS_LINUX)
-        if(availableDecoders.contains("vulkan"))
+        if(!use_opengl_renderer && availableDecoders.contains("vulkan"))
         {
             qCInfo(chiakiGui) << "Auto hw decoder selecting vulkan";
             session_info.hw_decoder = "vulkan";
+        }
+        else if(prefer_cuda)
+        {
+            qCInfo(chiakiGui) << "Auto hw decoder selecting cuda";
+            session_info.hw_decoder = "cuda";
         }
         else if(availableDecoders.contains("vaapi"))
         {
@@ -691,10 +1055,15 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
             session_info.hw_decoder = "vaapi";
         }
 #elif defined(Q_OS_WIN)
-        if(availableDecoders.contains("vulkan"))
+        if(!use_opengl_renderer && availableDecoders.contains("vulkan"))
         {
             qCInfo(chiakiGui) << "Auto hw decoder selecting vulkan";
             session_info.hw_decoder = "vulkan";
+        }
+        else if(prefer_cuda)
+        {
+            qCInfo(chiakiGui) << "Auto hw decoder selecting cuda";
+            session_info.hw_decoder = "cuda";
         }
         else if(availableDecoders.contains("d3d11va"))
         {
@@ -709,40 +1078,39 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
         }
 #endif
     }
+    fallbackVulkanDecoderForOpenGL();
     if (session_info.hw_decoder == "vulkan") {
+        session_info.hw_device_ctx = window->vulkanHwDeviceCtx();
+        if (!session_info.hw_device_ctx)
+        {
+            session_info.hw_decoder.clear();
+            qCInfo(chiakiGui) << "vulkan video decoding not supported by your gpu driver, retrying other hw video decoders";
 #if defined(Q_OS_LINUX)
-        if(qEnvironmentVariableIsSet("APPIMAGE") && (qEnvironmentVariableIsSet("SteamDeck") || qEnvironmentVariable("DESKTOP_SESSION").contains("steamos")))
-        {
-            qCInfo(chiakiGui) << "Auto hw decoder falling back to vaapi because radv has a bug with vulkan hw decode in SteamOS 3.6";
-            session_info.hw_decoder = "vaapi";
-        }
-        else
-        {
-#endif
-            session_info.hw_device_ctx = window->vulkanHwDeviceCtx();
-            if (!session_info.hw_device_ctx)
+            if(prefer_cuda)
             {
-                session_info.hw_decoder.clear();
-                qCInfo(chiakiGui) << "vulkan video decoding not supported by your gpu driver, retrying other hw video decoders";
-#if defined(Q_OS_LINUX)
-                if(availableDecoders.contains("vaapi"))
-                {
-                    qCInfo(chiakiGui) << "Falling back to vaapi";
-                    session_info.hw_decoder = "vaapi";
-                }
-#elif defined(Q_OS_WIN)
-                if(availableDecoders.contains("d3d11va"))
-                {
-                    qCInfo(chiakiGui) << "Falling back to d3d11va";
-                    session_info.hw_decoder = "d3d11va";
-                }
-#endif
+                qCInfo(chiakiGui) << "Falling back to cuda";
+                session_info.hw_decoder = "cuda";
             }
-            if(session_info.hw_decoder.isEmpty())
-                qCInfo(chiakiGui) << "Falling back to software decoder";
-#if defined(Q_OS_LINUX)
-        }
+            else if(availableDecoders.contains("vaapi"))
+            {
+                qCInfo(chiakiGui) << "Falling back to vaapi";
+                session_info.hw_decoder = "vaapi";
+            }
+#elif defined(Q_OS_WIN)
+            if(prefer_cuda)
+            {
+                qCInfo(chiakiGui) << "Falling back to cuda";
+                session_info.hw_decoder = "cuda";
+            }
+            else if(availableDecoders.contains("d3d11va"))
+            {
+                qCInfo(chiakiGui) << "Falling back to d3d11va";
+                session_info.hw_decoder = "d3d11va";
+            }
 #endif
+        }
+        if(session_info.hw_decoder.isEmpty())
+            qCInfo(chiakiGui) << "Falling back to software decoder";
     }
 
     try {
@@ -752,39 +1120,50 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
         return;
     }
 
-    connect(session, &StreamSession::FfmpegFrameAvailable, frame_thread->parent(), [this]() {
+    connect(session, &StreamSession::FfmpegFrameAvailable, frame_thread->parent(), [this, use_opengl_renderer]() {
         ChiakiFfmpegDecoder *decoder = session->GetFfmpegDecoder();
         if (!decoder) {
             qCCritical(chiakiGui) << "Session has no FFmpeg decoder";
             return;
         }
         int32_t frames_lost;
-        AVFrame *frame = chiaki_ffmpeg_decoder_pull_frame(decoder, &frames_lost);
-        if (!frame)
+        ChiakiFfmpegFrame frame = chiaki_ffmpeg_decoder_pull_frame(decoder, &frames_lost);
+        if (!frame.frame)
             return;
+        logDecoderDeliveryStats(static_cast<qint64>(chiaki_time_now_monotonic_us()), frames_lost, frame.recovered);
+        logDecoderFramePtsStats(static_cast<qint64>(chiaki_time_now_monotonic_us()), frame.pts, frame.duration);
+        if (frame.recovered)
+            pending_recovered_frame.storeRelaxed(1);
 
-        static const QSet<int> zero_copy_formats = {
-            AV_PIX_FMT_VULKAN,
-#ifdef Q_OS_LINUX
-            AV_PIX_FMT_VAAPI,
-#endif
-        };
-        if (frame->hw_frames_ctx && (!zero_copy_formats.contains(frame->format) || disable_zero_copy)) {
-            AVFrame *sw_frame = av_frame_alloc();
-            if (av_hwframe_transfer_data(sw_frame, frame, 0) < 0) {
-                qCWarning(chiakiGui) << "Failed to transfer frame from hardware";
-                av_frame_unref(frame);
-                av_frame_free(&sw_frame);
-                return;
-            }
-            av_frame_copy_props(sw_frame, frame);
-            av_frame_unref(frame);
-            frame = sw_frame;
+        const qint64 prepare_begin_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
+        if (!prepareFrameForPresentation(frame, use_opengl_renderer))
+        {
+            av_frame_free(&frame.frame);
+            return;
         }
-        QMetaObject::invokeMethod(window, std::bind(&QmlMainWindow::presentFrame, window, frame, frames_lost));
+        const qint64 prepare_end_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
+        if (prepare_end_us >= prepare_begin_us && prepare_end_us - prepare_begin_us >= 5000) {
+            CHIAKI_NOISY_DEBUG().nospace()
+                << "[decode] prepare_frame_us=" << (prepare_end_us - prepare_begin_us)
+                << " pts=" << frame.pts;
+        }
+
+        if (pending_recovered_frame.fetchAndStoreRelaxed(0) != 0) {
+            frame.recovered = true;
+        }
+
+        const qint64 delivery_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
+        QmlMainWindow *target_window = window;
+        QMetaObject::invokeMethod(target_window, [target_window, frame, frames_lost, delivery_us]() mutable {
+            target_window->presentFrame(frame, frames_lost, delivery_us);
+        });
     });
 
-    connect(session, &StreamSession::SessionQuit, this, [this](ChiakiQuitReason reason, const QString &reason_str) {
+    StreamSession *session_for_connections = session;
+    connect(session, &StreamSession::SessionQuit, this, [this, session_for_connections](ChiakiQuitReason reason, const QString &reason_str) {
+        if (session != session_for_connections)
+            return;
+
         if (chiaki_quit_reason_is_error(reason)) {
             QString m = tr("Chiaki Session has quit") + ":\n" + chiaki_quit_reason_string(reason);
             if (!reason_str.isEmpty())
@@ -795,9 +1174,14 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
         chiaki_log_mutex.lock();
         chiaki_log_ctx = nullptr;
         chiaki_log_mutex.unlock();
+        pending_recovered_frame.storeRelaxed(0);
+        {
+            QMutexLocker locker(&hw_transfer_state_mutex);
+            logged_hw_transfer_formats.clear();
+            logged_hw_transfer_failures.clear();
+        }
 
-        session->deleteLater();
-        session = nullptr;
+        teardownSession();
         emit sessionChanged(session);
 
         sleep_inhibit->release();
@@ -822,7 +1206,6 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
         if(finished)
         {
             setConnectState(PsnConnectState::DataConnectionFinished);
-            emit sessionChanged(session);
         }
         else
             setConnectState(PsnConnectState::DataConnectionStart);
@@ -832,28 +1215,13 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
 
     connect(session, &StreamSession::AutoRegistSucceeded, this, &QmlBackend::finishAutoRegister);
 
-    connect(session, &StreamSession::ConnectedChanged, this, [this]() {
-        if (session->IsConnected())
+    connect(session, &StreamSession::ConnectedChanged, this, [this, session_for_connections]() {
+        if (session != session_for_connections)
+            return;
+
+        if (session_for_connections->IsConnected())
             setDiscoveryEnabled(false);
     });
-
-    if (window->windowState() != Qt::WindowFullScreen)
-    {
-        if(settings->GetWindowType() == WindowType::CustomResolution)
-        {
-            window->resize(settings->GetCustomResolutionWidth(), settings->GetCustomResolutionHeight());
-            window->setMaximumSize(QSize(settings->GetCustomResolutionWidth(), settings->GetCustomResolutionHeight()));
-        }
-        else if(settings->GetWindowType() == WindowType::AdjustableResolution)
-        {
-            window->normalTime();
-            if(!settings->GetStreamGeometry().isEmpty())
-                window->setGeometry(settings->GetStreamGeometry());
-        }
-        else
-            window->resize(connect_info.video_profile.width, connect_info.video_profile.height);
-    }
-
     chiaki_log_mutex.lock();
     chiaki_log_ctx = session->GetChiakiLog();
     chiaki_log_mutex.unlock();
@@ -864,25 +1232,13 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
         {
             wakeup_start = true;
             wakeup_start_timer->start(WAKEUP_WAIT_SECONDS * 1000);
+            wakeup_resend_timer->start();
             emit wakeupStartInitiated();
-            updateDiscoveryHosts();
+            QTimer::singleShot(0, this, &QmlBackend::updateDiscoveryHosts);
         }
         else
         {
-            try {
-                session->Start();
-            } catch (const Exception &e) {
-                emit error(tr("Stream failed"), tr("Failed to start Stream Session: %1").arg(e.what()));
-                chiaki_log_mutex.lock();
-                chiaki_log_ctx = nullptr;
-                chiaki_log_mutex.unlock();
-                session->deleteLater();
-                session = nullptr;
-                return;
-            }
-            emit sessionChanged(session);
-
-            sleep_inhibit->inhibit();
+            startSession(true);
         }
     }
     else
@@ -893,7 +1249,7 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
             setConnectState(PsnConnectState::RegisteringConsole);
         else
             setConnectState(PsnConnectState::InitiatingConnection);
-        emit psnConnect(session, session_info.duid, chiaki_target_is_ps5(session_info.target));
+            emit psnConnect(session, session_info.duid, chiaki_target_is_ps5(session_info.target));
     }
 }
 
@@ -937,6 +1293,8 @@ void QmlBackend::wakeUpHost(int index, QString nickname)
     auto server = displayServerAt(index);
     if (!server.valid)
         return;
+    if (!server.registered)
+        return;
     if (!nickname.isEmpty())
     {
         waking_sleeping_nicknames.append(nickname);
@@ -945,7 +1303,13 @@ void QmlBackend::wakeUpHost(int index, QString nickname)
             emit hostsChanged();
         });
     }
-    sendWakeup(server);
+    const QString wake_host = server.GetHostAddr();
+    const QByteArray wake_regist_key = server.registered_host.GetRPRegistKey();
+    const bool wake_ps5 = server.IsPS5();
+    QTimer::singleShot(0, this, [this, wake_host, wake_regist_key, wake_ps5]() {
+        if(!sendWakeup(wake_host, wake_regist_key, wake_ps5))
+            qCWarning(chiakiGui) << "Couldn't wakeup server";
+    });
 }
 
 void QmlBackend::setConsolePin(int index, QString console_pin)
@@ -1181,9 +1545,13 @@ void QmlBackend::connectToHost(int index, QString nickname)
 
     if (server.discovered && server.discovery_host.state == CHIAKI_DISCOVERY_HOST_STATE_STANDBY)
     {
-        if(!sendWakeup(server))
+        const QString wake_host = server.GetHostAddr();
+        const QByteArray wake_regist_key = server.registered_host.GetRPRegistKey();
+        const bool wake_ps5 = server.IsPS5();
+        if(!sendWakeup(wake_host, wake_regist_key, wake_ps5))
         {
             qCWarning(chiakiGui) << "Couldn't wakeup server";
+            window->setWindowAdjustable(true);
             return;
         }
         if(nickname.isEmpty())
@@ -1315,7 +1683,7 @@ void QmlBackend::sessionGoHome()
 
 void QmlBackend::enterPin(const QString &pin)
 {
-    qCInfo(chiakiGui) << "Set login pin " << pin;
+    qCInfo(chiakiGui) << "Set login pin";
     if (session)
         session->SetLoginPIN(pin);
 }
@@ -1367,12 +1735,7 @@ void QmlBackend::stopAutoConnect()
         if(wakeup_start)
         {
             wakeup_start = false;
-            chiaki_log_mutex.lock();
-            chiaki_log_ctx = nullptr;
-            chiaki_log_mutex.unlock();
-
-            session->deleteLater();
-            session = nullptr;
+            teardownSession();
         }
     }
     emit autoConnectChanged();
@@ -1709,6 +2072,12 @@ void QmlBackend::creatingControllerMapping(bool creating_controller_mapping)
     ControllerManager::GetInstance()->creatingControllerMapping(creating_controller_mapping);
 }
 
+void QmlBackend::beginControllerMapping(bool reset_mapping)
+{
+    controller_mapping_reset_requested = reset_mapping;
+    creatingControllerMapping(true);
+}
+
 void QmlBackend::controllerMappingChangeButton(QString button)
 {
     if(!controller_mapping_in_progress || !controller_mapping_controller)
@@ -1785,7 +2154,7 @@ void QmlBackend::controllerMappingUpdate(Controller *controller)
     if(controller_mapping_in_progress)
         return;
     controller_mapping_controller = controller;
-    if(controller->IsSteamVirtual())
+    if(controller->IsSteamVirtual() && !controller_mapping_reset_requested)
     {
         controllerMappingQuit();
         emit controllerMappingSteamControllerSelected();
@@ -1892,6 +2261,7 @@ void QmlBackend::controllerMappingQuit()
         controller_mapping_controller->IsUpdatingMappingButton(false);
     else
         creatingControllerMapping(false);
+    controller_mapping_reset_requested = false;
     setEnableAnalogStickMapping(false);
     controller_mapping_controller = nullptr;
     setControllerMappingDefaultMapping(false);
@@ -1973,24 +2343,7 @@ void QmlBackend::updateDiscoveryHosts()
                 wakeup_nickname.clear();
                 wakeup_start = false;
                 wakeup_start_timer->stop();
-                bool session_start_succeeded = true;
-
-                try {
-                    session->Start();
-                } catch (const Exception &e) {
-                    emit error(tr("Stream failed"), tr("Failed to start Stream Session: %1").arg(e.what()));
-                    session_start_succeeded = false;
-                    chiaki_log_mutex.lock();
-                    chiaki_log_ctx = nullptr;
-                    chiaki_log_mutex.unlock();
-                    session->deleteLater();
-                    session = nullptr;
-                }
-                if(session_start_succeeded)
-                {
-                    emit sessionChanged(session);
-                    sleep_inhibit->inhibit();
-                }
+                startSession(true);
             }
             else if(host.state == CHIAKI_DISCOVERY_HOST_STATE_STANDBY && session && session->IsConnecting())
             {
@@ -2017,6 +2370,44 @@ void QmlBackend::updateDiscoveryHosts()
         }
     }
     emit hostsChanged();
+}
+
+void QmlBackend::prepareStartupPresentation(bool present_warmup)
+{
+    if (!window)
+        return;
+
+    const auto &connect_info = session_info;
+    if (present_warmup && connect_info.video_profile.width > 0 && connect_info.video_profile.height > 0)
+        window->presentStartupWarmupFrame(connect_info.video_profile.width,
+                                          connect_info.video_profile.height,
+                                          connect_info.video_profile.codec == CHIAKI_CODEC_H265_HDR);
+}
+
+void QmlBackend::applyStartupWindowSizing()
+{
+    if (!window)
+        return;
+
+    const auto &connect_info = session_info;
+    if (window->windowState() == Qt::WindowFullScreen)
+        return;
+
+    if(settings->GetWindowType() == WindowType::CustomResolution)
+    {
+        window->resize(settings->GetCustomResolutionWidth(), settings->GetCustomResolutionHeight());
+        window->setMaximumSize(QSize(settings->GetCustomResolutionWidth(), settings->GetCustomResolutionHeight()));
+    }
+    else if(settings->GetWindowType() == WindowType::AdjustableResolution)
+    {
+        window->normalTime();
+        if(!settings->GetStreamGeometry().isEmpty())
+            window->setGeometry(settings->GetStreamGeometry());
+    }
+    else if (connect_info.video_profile.width > 0 && connect_info.video_profile.height > 0)
+    {
+        window->resize(connect_info.video_profile.width, connect_info.video_profile.height);
+    }
 }
 
 #if CHIAKI_GUI_ENABLE_STEAM_SHORTCUT

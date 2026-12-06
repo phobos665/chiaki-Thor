@@ -16,6 +16,8 @@ class QmlSettings : public QObject
     Q_PROPERTY(int disconnectAction READ disconnectAction WRITE setDisconnectAction NOTIFY disconnectActionChanged)
     Q_PROPERTY(int suspendAction READ suspendAction WRITE setSuspendAction NOTIFY suspendActionChanged)
     Q_PROPERTY(bool logVerbose READ logVerbose WRITE setLogVerbose NOTIFY logVerboseChanged)
+    Q_PROPERTY(bool logSanitize READ logSanitize WRITE setLogSanitize NOTIFY logSanitizeChanged)
+    Q_PROPERTY(bool vSyncEnabled READ vSyncEnabled WRITE setVSyncEnabled NOTIFY vSyncEnabledChanged)
     Q_PROPERTY(int rumbleHapticsIntensity READ rumbleHapticsIntensity WRITE setRumbleHapticsIntensity NOTIFY rumbleHapticsIntensityChanged)
 #ifdef CHIAKI_GUI_ENABLE_STEAMDECK_NATIVE
     Q_PROPERTY(bool steamDeckHaptics READ steamDeckHaptics WRITE setSteamDeckHaptics NOTIFY steamDeckHapticsChanged)
@@ -51,12 +53,15 @@ class QmlSettings : public QObject
     Q_PROPERTY(QString audioInDevice READ audioInDevice WRITE setAudioInDevice NOTIFY audioInDeviceChanged)
     Q_PROPERTY(QString audioOutDevice READ audioOutDevice WRITE setAudioOutDevice NOTIFY audioOutDeviceChanged)
     Q_PROPERTY(QString decoder READ decoder WRITE setDecoder NOTIFY decoderChanged)
+    Q_PROPERTY(bool useZeroCopy READ useZeroCopy WRITE setUseZeroCopy NOTIFY useZeroCopyChanged)
+    Q_PROPERTY(bool vulkanDeferredSwap READ vulkanDeferredSwap WRITE setVulkanDeferredSwap NOTIFY vulkanDeferredSwapChanged)
     Q_PROPERTY(int windowType READ windowType WRITE setWindowType NOTIFY windowTypeChanged)
     Q_PROPERTY(uint customResolutionWidth READ customResolutionWidth WRITE setCustomResolutionWidth NOTIFY customResolutionWidthChanged)
     Q_PROPERTY(uint customResolutionHeight READ customResolutionHeight WRITE setCustomResolutionHeight NOTIFY customResolutionHeightChanged)
     Q_PROPERTY(int videoPreset READ videoPreset WRITE setVideoPreset NOTIFY videoPresetChanged)
+    Q_PROPERTY(int rendererBackend READ rendererBackend WRITE setRendererBackend NOTIFY rendererBackendChanged)
     Q_PROPERTY(float sZoomFactor READ sZoomFactor WRITE setSZoomFactor NOTIFY sZoomFactorChanged)
-    Q_PROPERTY(int packetLossMax READ packetLossMax WRITE setPacketLossMax NOTIFY packetLossMaxChanged)
+    Q_PROPERTY(int packetLossReportedMax READ packetLossReportedMax WRITE setPacketLossReportedMax NOTIFY packetLossReportedMaxChanged)
     Q_PROPERTY(QString autoConnectMac READ autoConnectMac WRITE setAutoConnectMac NOTIFY autoConnectMacChanged)
     Q_PROPERTY(bool allowJoystickBackgroundEvents READ allowJoystickBackgroundEvents WRITE setAllowJoystickBackgroundEvents NOTIFY allowJoystickBackgroundEventsChanged)
     Q_PROPERTY(QString logDirectory READ logDirectory CONSTANT)
@@ -68,6 +73,9 @@ class QmlSettings : public QObject
     Q_PROPERTY(QString currentProfile READ currentProfile WRITE setCurrentProfile NOTIFY currentProfileChanged)
     Q_PROPERTY(QVariantList controllerMapping READ controllerMapping NOTIFY controllerMappingChanged)
     Q_PROPERTY(uint wifiDroppedNotif READ wifiDroppedNotif WRITE setWifiDroppedNotif NOTIFY wifiDroppedNotifChanged)
+    Q_PROPERTY(bool portGuessingEnabled READ portGuessingEnabled WRITE setPortGuessingEnabled NOTIFY portGuessingEnabledChanged)
+    Q_PROPERTY(int portGuessCount READ portGuessCount WRITE setPortGuessCount NOTIFY portGuessCountChanged)
+    Q_PROPERTY(int portGuessSocketCount READ portGuessSocketCount WRITE setPortGuessSocketCount NOTIFY portGuessSocketCountChanged)
     Q_PROPERTY(QString psnRefreshToken READ psnRefreshToken WRITE setPsnRefreshToken NOTIFY psnRefreshTokenChanged)
     Q_PROPERTY(QString psnAuthToken READ psnAuthToken WRITE setPsnAuthToken NOTIFY psnAuthTokenChanged)
     Q_PROPERTY(QString psnAuthTokenExpiry READ psnAuthTokenExpiry WRITE setPsnAuthTokenExpiry NOTIFY psnAuthTokenExpiryChanged)
@@ -75,6 +83,7 @@ class QmlSettings : public QObject
     Q_PROPERTY(bool mouseTouchEnabled READ mouseTouchEnabled WRITE setMouseTouchEnabled NOTIFY mouseTouchEnabledChanged)
     Q_PROPERTY(bool keyboardEnabled READ keyboardEnabled WRITE setKeyboardEnabled NOTIFY keyboardEnabledChanged)
     Q_PROPERTY(bool dpadTouchEnabled READ dpadTouchEnabled WRITE setDpadTouchEnabled NOTIFY dpadTouchEnabledChanged)
+    Q_PROPERTY(bool iDROnFECFailureEnabled READ iDROnFECFailureEnabled WRITE setIDROnFECFailureEnabled NOTIFY iDROnFECFailureEnabledChanged)
     Q_PROPERTY(uint16_t dpadTouchIncrement READ dpadTouchIncrement WRITE setDpadTouchIncrement NOTIFY dpadTouchIncrementChanged)
     Q_PROPERTY(uint dpadTouchShortcut1 READ dpadTouchShortcut1 WRITE setDpadTouchShortcut1 NOTIFY dpadTouchShortcut1Changed)
     Q_PROPERTY(uint dpadTouchShortcut2 READ dpadTouchShortcut2 WRITE setDpadTouchShortcut2 NOTIFY dpadTouchShortcut2Changed)
@@ -87,10 +96,15 @@ class QmlSettings : public QObject
     Q_PROPERTY(uint streamMenuShortcut4 READ streamMenuShortcut4 WRITE setStreamMenuShortcut4 NOTIFY streamMenuShortcut4Changed)
     Q_PROPERTY(int placeboUpscaler READ placeboUpscaler WRITE setPlaceboUpscaler NOTIFY placeboUpscalerChanged)
     Q_PROPERTY(int placeboPlaneUpscaler READ placeboPlaneUpscaler WRITE setPlaceboPlaneUpscaler NOTIFY placeboPlaneUpscalerChanged)
-    Q_PROPERTY(int placeboDownscaler READ placeboDownscaler WRITE setPlaceboDownscaler NOTIFY placeboDownscalerChanged)
-    Q_PROPERTY(int placeboPlaneDownscaler READ placeboPlaneDownscaler WRITE setPlaceboPlaneDownscaler NOTIFY placeboPlaneDownscalerChanged)
-    Q_PROPERTY(int placeboFrameMixer READ placeboFrameMixer WRITE setPlaceboFrameMixer NOTIFY placeboFrameMixerChanged)
-    Q_PROPERTY(float placeboAntiringingStrength READ placeboAntiringingStrength WRITE setPlaceboAntiringingStrength NOTIFY placeboAntiringingStrengthChanged)
+	Q_PROPERTY(int placeboDownscaler READ placeboDownscaler WRITE setPlaceboDownscaler NOTIFY placeboDownscalerChanged)
+	Q_PROPERTY(int placeboPlaneDownscaler READ placeboPlaneDownscaler WRITE setPlaceboPlaneDownscaler NOTIFY placeboPlaneDownscalerChanged)
+	Q_PROPERTY(int placeboFrameMixer READ placeboFrameMixer WRITE setPlaceboFrameMixer NOTIFY placeboFrameMixerChanged)
+	Q_PROPERTY(bool directFrameMapping READ directFrameMapping WRITE setDirectFrameMapping NOTIFY directFrameMappingChanged)
+	Q_PROPERTY(bool placeboDeinterlaceEnabled READ placeboDeinterlaceEnabled WRITE setPlaceboDeinterlaceEnabled NOTIFY placeboDeinterlaceEnabledChanged)
+	Q_PROPERTY(int placeboDeinterlacePreset READ placeboDeinterlacePreset WRITE setPlaceboDeinterlacePreset NOTIFY placeboDeinterlacePresetChanged)
+	Q_PROPERTY(int placeboDeinterlaceAlgorithm READ placeboDeinterlaceAlgorithm WRITE setPlaceboDeinterlaceAlgorithm NOTIFY placeboDeinterlaceAlgorithmChanged)
+	Q_PROPERTY(bool placeboDeinterlaceSkipSpatial READ placeboDeinterlaceSkipSpatial WRITE setPlaceboDeinterlaceSkipSpatial NOTIFY placeboDeinterlaceSkipSpatialChanged)
+	Q_PROPERTY(float placeboAntiringingStrength READ placeboAntiringingStrength WRITE setPlaceboAntiringingStrength NOTIFY placeboAntiringingStrengthChanged)
     Q_PROPERTY(bool placeboDebandEnabled READ placeboDebandEnabled WRITE setPlaceboDebandEnabled NOTIFY placeboDebandEnabledChanged)
     Q_PROPERTY(int placeboDebandPreset READ placeboDebandPreset WRITE setPlaceboDebandPreset NOTIFY placeboDebandPresetChanged)
     Q_PROPERTY(int placeboDebandIterations READ placeboDebandIterations WRITE setPlaceboDebandIterations NOTIFY placeboDebandIterationsChanged)
@@ -189,6 +203,10 @@ public:
 
     bool logVerbose() const;
     void setLogVerbose(bool verbose);
+    bool logSanitize() const;
+    void setLogSanitize(bool enabled);
+    bool vSyncEnabled() const;
+    void setVSyncEnabled(bool enabled);
 
     int rumbleHapticsIntensity() const;
     void setRumbleHapticsIntensity(int intensity);
@@ -203,6 +221,9 @@ public:
 
     bool buttonsByPosition() const;
     void setButtonsByPosition(bool buttonsByPosition);
+
+    bool iDROnFECFailureEnabled() const;
+    void setIDROnFECFailureEnabled(bool enabled);
 
     bool allowJoystickBackgroundEvents() const;
     void setAllowJoystickBackgroundEvents(bool allowJoystickBackgroundEvents);
@@ -272,6 +293,10 @@ public:
 
     QString decoder() const;
     void setDecoder(const QString &decoder);
+    bool useZeroCopy() const;
+    void setUseZeroCopy(bool enabled);
+    bool vulkanDeferredSwap() const;
+    void setVulkanDeferredSwap(bool enabled);
 
     int windowType() const;
     void setWindowType(int type);
@@ -285,17 +310,27 @@ public:
     float sZoomFactor() const;
     void setSZoomFactor(float factor);
 
-    int packetLossMax() const;
-    void setPacketLossMax(int packet_loss_max);
+    int packetLossReportedMax() const;
+    void setPacketLossReportedMax(int packet_loss_reported_max);
 
     int videoPreset() const;
     void setVideoPreset(int preset);
+
+    int rendererBackend() const;
+    void setRendererBackend(int backend);
+    Q_INVOKABLE bool restartApplication();
 
     QString autoConnectMac() const;
     void setAutoConnectMac(const QString &mac);
 
     uint wifiDroppedNotif() const;
     void setWifiDroppedNotif(uint percent);
+    bool portGuessingEnabled() const;
+    void setPortGuessingEnabled(bool enabled);
+    int portGuessCount() const;
+    void setPortGuessCount(int count);
+    int portGuessSocketCount() const;
+    void setPortGuessSocketCount(int count);
 
     int placeboUpscaler() const;
     void setPlaceboUpscaler(int upscaler);
@@ -310,7 +345,21 @@ public:
     void setPlaceboPlaneDownscaler(int downscaler);
 
     int placeboFrameMixer() const;
+    bool directFrameMapping() const;
+    void setDirectFrameMapping(bool enabled);
     void setPlaceboFrameMixer(int mixer);
+
+    bool placeboDeinterlaceEnabled() const;
+    void setPlaceboDeinterlaceEnabled(bool enabled);
+
+    int placeboDeinterlacePreset() const;
+    void setPlaceboDeinterlacePreset(int preset);
+
+    int placeboDeinterlaceAlgorithm() const;
+    void setPlaceboDeinterlaceAlgorithm(int algorithm);
+
+    bool placeboDeinterlaceSkipSpatial() const;
+    void setPlaceboDeinterlaceSkipSpatial(bool skip);
 
     float placeboAntiringingStrength() const;
     void setPlaceboAntiringingStrength(float strength);
@@ -570,6 +619,8 @@ signals:
     void disconnectActionChanged();
     void suspendActionChanged();
     void logVerboseChanged();
+    void logSanitizeChanged();
+    void vSyncEnabledChanged();
     void rumbleHapticsIntensityChanged();
     void buttonsByPositionChanged();
     void allowJoystickBackgroundEventsChanged();
@@ -601,6 +652,7 @@ signals:
     void bitrateRemotePS5Changed();
     void codecLocalPS5Changed();
     void codecRemotePS5Changed();
+    void vulkanDeferredSwapChanged();
     void displayTargetPeakChanged();
     void displayTargetContrastChanged();
     void displayTargetPrimChanged();
@@ -610,12 +662,17 @@ signals:
     void audioOutDeviceChanged();
     void audioInDeviceChanged();
     void wifiDroppedNotifChanged();
+    void portGuessingEnabledChanged();
+    void portGuessCountChanged();
+    void portGuessSocketCountChanged();
     void decoderChanged();
+    void useZeroCopyChanged();
     void windowTypeChanged();
     void customResolutionWidthChanged();
     void customResolutionHeightChanged();
     void sZoomFactorChanged();
     void videoPresetChanged();
+    void rendererBackendChanged();
     void autoConnectMacChanged();
     void audioDevicesChanged();
     void registeredHostsChanged();
@@ -637,7 +694,8 @@ signals:
     void streamMenuShortcut3Changed();
     void streamMenuShortcut4Changed();
     void controllerMappingChanged();
-    void packetLossMaxChanged();
+    void packetLossReportedMaxChanged();
+    void iDROnFECFailureEnabledChanged();
     void currentProfileChanged();
     void profilesChanged();
     void placeboUpscalerChanged();
@@ -645,6 +703,11 @@ signals:
     void placeboDownscalerChanged();
     void placeboPlaneDownscalerChanged();
     void placeboFrameMixerChanged();
+    void directFrameMappingChanged();
+    void placeboDeinterlaceEnabledChanged();
+    void placeboDeinterlacePresetChanged();
+    void placeboDeinterlaceAlgorithmChanged();
+    void placeboDeinterlaceSkipSpatialChanged();
     void placeboAntiringingStrengthChanged();
     void placeboDebandEnabledChanged();
     void placeboDebandPresetChanged();

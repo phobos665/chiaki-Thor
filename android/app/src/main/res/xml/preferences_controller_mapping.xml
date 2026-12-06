@@ -90,10 +90,65 @@
             app:title="@string/preferences_button_ps_title"
             app:icon="@drawable/ic_gamepad"
             app:summary="@string/preferences_button_mapping_none" />
+    </PreferenceCategory>
+
+    <PreferenceCategory
+        app:title="@string/preferences_controller_mapping_category_touchpad">
+        <Preference
+            app:selectable="false"
+            app:summary="@string/preferences_controller_mapping_touchpad_info" />
 
         <Preference
             app:key="button_mapping_touchpad"
             app:title="@string/preferences_button_touchpad_title"
+            app:icon="@drawable/ic_gamepad"
+            app:summary="@string/preferences_button_mapping_none" />
+
+        <Preference
+            app:key="button_mapping_touchpad_left"
+            app:title="@string/preferences_button_touchpad_left_title"
+            app:icon="@drawable/ic_gamepad"
+            app:summary="@string/preferences_button_mapping_none" />
+
+        <Preference
+            app:key="button_mapping_touchpad_right"
+            app:title="@string/preferences_button_touchpad_right_title"
+            app:icon="@drawable/ic_gamepad"
+            app:summary="@string/preferences_button_mapping_none" />
+
+        <Preference
+            app:key="button_mapping_touchpad_top"
+            app:title="@string/preferences_button_touchpad_top_title"
+            app:icon="@drawable/ic_gamepad"
+            app:summary="@string/preferences_button_mapping_none" />
+
+        <Preference
+            app:key="button_mapping_touchpad_bottom"
+            app:title="@string/preferences_button_touchpad_bottom_title"
+            app:icon="@drawable/ic_gamepad"
+            app:summary="@string/preferences_button_mapping_none" />
+
+        <Preference
+            app:key="button_mapping_touchpad_swipe_up"
+            app:title="@string/preferences_button_touchpad_swipe_up_title"
+            app:icon="@drawable/ic_gamepad"
+            app:summary="@string/preferences_button_mapping_none" />
+
+        <Preference
+            app:key="button_mapping_touchpad_swipe_down"
+            app:title="@string/preferences_button_touchpad_swipe_down_title"
+            app:icon="@drawable/ic_gamepad"
+            app:summary="@string/preferences_button_mapping_none" />
+
+        <Preference
+            app:key="button_mapping_touchpad_swipe_left"
+            app:title="@string/preferences_button_touchpad_swipe_left_title"
+            app:icon="@drawable/ic_gamepad"
+            app:summary="@string/preferences_button_mapping_none" />
+
+        <Preference
+            app:key="button_mapping_touchpad_swipe_right"
+            app:title="@string/preferences_button_touchpad_swipe_right_title"
             app:icon="@drawable/ic_gamepad"
             app:summary="@string/preferences_button_mapping_none" />
     </PreferenceCategory>

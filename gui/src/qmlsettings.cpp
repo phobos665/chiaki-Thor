@@ -9,10 +9,51 @@
 #include <QStandardPaths>
 #include <QFileDialog>
 #include <QApplication>
+#include <QCoreApplication>
+#include <QProcess>
 
 extern "C" {
 #include <libavcodec/avcodec.h>
+#include <libavutil/hwcontext.h>
 #include <SDL.h>
+}
+
+static bool codecSupportsHwDevice(enum AVCodecID codec_id, AVHWDeviceType type)
+{
+    const AVCodec *codec = avcodec_find_decoder(codec_id);
+    if (!codec)
+        return false;
+
+    for (int i = 0;; i++) {
+        const AVCodecHWConfig *config = avcodec_get_hw_config(codec, i);
+        if (!config)
+            return false;
+        if ((config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX) && config->device_type == type)
+            return true;
+    }
+}
+
+static bool hwDecoderRuntimeAvailable(const QString &name)
+{
+    const QByteArray name_utf8 = name.toUtf8();
+    const AVHWDeviceType type = av_hwdevice_find_type_by_name(name_utf8.constData());
+    if (type == AV_HWDEVICE_TYPE_NONE)
+        return false;
+
+    // CUDA can be compiled into FFmpeg even when the runtime driver/device is unusable,
+    // or the h264/hevc decoders were built without a CUDA hwconfig.
+    if (type == AV_HWDEVICE_TYPE_CUDA) {
+        AVBufferRef *hw_device_ctx = nullptr;
+        const int err = av_hwdevice_ctx_create(&hw_device_ctx, type, nullptr, nullptr, 0);
+        if (hw_device_ctx)
+            av_buffer_unref(&hw_device_ctx);
+        if (err < 0)
+            return false;
+        return codecSupportsHwDevice(AV_CODEC_ID_H264, type)
+            && codecSupportsHwDevice(AV_CODEC_ID_HEVC, type);
+    }
+
+    return true;
 }
 
 QmlSettings::QmlSettings(Settings *settings, QObject *parent)
@@ -181,6 +222,28 @@ void QmlSettings::setLogVerbose(bool verbose)
     emit logVerboseChanged();
 }
 
+bool QmlSettings::logSanitize() const
+{
+    return settings->GetLogSanitize();
+}
+
+void QmlSettings::setLogSanitize(bool enabled)
+{
+    settings->SetLogSanitize(enabled);
+    emit logSanitizeChanged();
+}
+
+bool QmlSettings::vSyncEnabled() const
+{
+    return settings->GetVSyncEnabled();
+}
+
+void QmlSettings::setVSyncEnabled(bool enabled)
+{
+    settings->SetVSyncEnabled(enabled);
+    emit vSyncEnabledChanged();
+}
+
 int QmlSettings::rumbleHapticsIntensity() const
 {
     return static_cast<int>(settings->GetRumbleHapticsIntensity());
@@ -190,6 +253,17 @@ void QmlSettings::setRumbleHapticsIntensity(int intensity)
 {
     settings->SetRumbleHapticsIntensity(static_cast<RumbleHapticsIntensity>(intensity));
     emit rumbleHapticsIntensityChanged();
+}
+
+bool QmlSettings::iDROnFECFailureEnabled() const
+{
+    return settings->GetIDROnFECFailureEnabled();
+}
+
+void QmlSettings::setIDROnFECFailureEnabled(bool enabled)
+{
+    settings->SetIDROnFECFailureEnabled(enabled);
+    emit iDROnFECFailureEnabledChanged();
 }
 
 #ifdef CHIAKI_GUI_ENABLE_STEAMDECK_NATIVE
@@ -503,6 +577,28 @@ void QmlSettings::setDecoder(const QString &decoder)
     emit decoderChanged();
 }
 
+bool QmlSettings::useZeroCopy() const
+{
+    return settings->GetUseZeroCopy();
+}
+
+void QmlSettings::setUseZeroCopy(bool enabled)
+{
+    settings->SetUseZeroCopy(enabled);
+    emit useZeroCopyChanged();
+}
+
+bool QmlSettings::vulkanDeferredSwap() const
+{
+    return settings->GetVulkanDeferredSwap();
+}
+
+void QmlSettings::setVulkanDeferredSwap(bool enabled)
+{
+    settings->SetVulkanDeferredSwap(enabled);
+    emit vulkanDeferredSwapChanged();
+}
+
 int QmlSettings::windowType() const
 {
     return static_cast<int>(settings->GetWindowType());
@@ -547,16 +643,16 @@ void QmlSettings::setSZoomFactor(float factor)
     emit sZoomFactorChanged();
 }
 
-int QmlSettings::packetLossMax() const
+int QmlSettings::packetLossReportedMax() const
 {
-    return (settings->GetPacketLossMax() * 100);
+    return static_cast<int>(settings->GetPacketLossReportedMax() * 100);
 }
 
-void QmlSettings::setPacketLossMax(int packet_loss_max)
+void QmlSettings::setPacketLossReportedMax(int packet_loss_reported_max)
 {
-    float packet_loss = (float)packet_loss_max / (float)100;
-    settings->SetPacketLossMax(packet_loss);
-    emit packetLossMaxChanged();
+    float packet_loss = static_cast<float>(packet_loss_reported_max) / 100.0f;
+    settings->SetPacketLossReportedMax(packet_loss);
+    emit packetLossReportedMaxChanged();
 }
 
 int QmlSettings::videoPreset() const
@@ -568,6 +664,39 @@ void QmlSettings::setVideoPreset(int preset)
 {
     settings->SetPlaceboPreset(static_cast<PlaceboPreset>(preset));
     emit videoPresetChanged();
+}
+
+int QmlSettings::rendererBackend() const
+{
+    return static_cast<int>(settings->GetRenderBackend());
+}
+
+void QmlSettings::setRendererBackend(int backend)
+{
+    if (backend < static_cast<int>(RenderBackend::Vulkan) ||
+        backend > static_cast<int>(RenderBackend::OpenGL)) {
+        qWarning() << "Ignoring invalid renderer backend value:" << backend;
+        return;
+    }
+
+    auto next_backend = static_cast<RenderBackend>(backend);
+    if (settings->GetRenderBackend() == next_backend)
+        return;
+
+    settings->SetRenderBackend(next_backend);
+    emit rendererBackendChanged();
+}
+
+bool QmlSettings::restartApplication()
+{
+    settings->Sync();
+    const QString application = QCoreApplication::applicationFilePath();
+    const QStringList arguments = QCoreApplication::arguments().mid(1);
+    if (!QProcess::startDetached(application, arguments)) {
+        qWarning() << "Failed to relaunch application";
+        return false;
+    }
+    return true;
 }
 
 QString QmlSettings::autoConnectMac() const
@@ -590,6 +719,39 @@ void QmlSettings::setWifiDroppedNotif(const uint percent)
 {
     settings->SetWifiDroppedNotif(percent);
     emit wifiDroppedNotifChanged();
+}
+
+bool QmlSettings::portGuessingEnabled() const
+{
+    return settings->GetPortGuessingEnabled();
+}
+
+void QmlSettings::setPortGuessingEnabled(bool enabled)
+{
+    settings->SetPortGuessingEnabled(enabled);
+    emit portGuessingEnabledChanged();
+}
+
+int QmlSettings::portGuessCount() const
+{
+    return settings->GetPortGuessCount();
+}
+
+void QmlSettings::setPortGuessCount(int count)
+{
+    settings->SetPortGuessCount(count);
+    emit portGuessCountChanged();
+}
+
+int QmlSettings::portGuessSocketCount() const
+{
+    return settings->GetPortGuessSocketCount();
+}
+
+void QmlSettings::setPortGuessSocketCount(int count)
+{
+    settings->SetPortGuessSocketCount(count);
+    emit portGuessSocketCountChanged();
 }
 
 QString QmlSettings::psnAuthToken() const
@@ -814,10 +976,71 @@ int QmlSettings::placeboFrameMixer() const
 {
     return static_cast<int>(settings->GetPlaceboFrameMixer());
 }
+bool QmlSettings::directFrameMapping() const
+{
+    return settings->GetDirectFrameMapping();
+}
+
+void QmlSettings::setDirectFrameMapping(bool enabled)
+{
+    if (enabled == settings->GetDirectFrameMapping())
+        return;
+    settings->SetDirectFrameMapping(enabled);
+    emit directFrameMappingChanged();
+}
+
 void QmlSettings::setPlaceboFrameMixer(int mixer)
 {
     settings->SetPlaceboFrameMixer(static_cast<PlaceboFrameMixer>(mixer));
     emit placeboFrameMixerChanged();
+    emit placeboChanged();
+}
+
+bool QmlSettings::placeboDeinterlaceEnabled() const
+{
+    return settings->GetPlaceboDeinterlaceEnabled();
+}
+
+void QmlSettings::setPlaceboDeinterlaceEnabled(bool enabled)
+{
+    settings->SetPlaceboDeinterlaceEnabled(enabled);
+    emit placeboDeinterlaceEnabledChanged();
+    emit placeboChanged();
+}
+
+int QmlSettings::placeboDeinterlacePreset() const
+{
+    return static_cast<int>(settings->GetPlaceboDeinterlacePreset());
+}
+
+void QmlSettings::setPlaceboDeinterlacePreset(int preset)
+{
+    settings->SetPlaceboDeinterlacePreset(static_cast<PlaceboDeinterlacePreset>(preset));
+    emit placeboDeinterlacePresetChanged();
+    emit placeboChanged();
+}
+
+int QmlSettings::placeboDeinterlaceAlgorithm() const
+{
+    return static_cast<int>(settings->GetPlaceboDeinterlaceAlgorithm());
+}
+
+void QmlSettings::setPlaceboDeinterlaceAlgorithm(int algorithm)
+{
+    settings->SetPlaceboDeinterlaceAlgorithm(static_cast<PlaceboDeinterlaceAlgorithm>(algorithm));
+    emit placeboDeinterlaceAlgorithmChanged();
+    emit placeboChanged();
+}
+
+bool QmlSettings::placeboDeinterlaceSkipSpatial() const
+{
+    return settings->GetPlaceboDeinterlaceSkipSpatial();
+}
+
+void QmlSettings::setPlaceboDeinterlaceSkipSpatial(bool skip)
+{
+    settings->SetPlaceboDeinterlaceSkipSpatial(skip);
+    emit placeboDeinterlaceSkipSpatialChanged();
     emit placeboChanged();
 }
 
@@ -1465,10 +1688,12 @@ QStringList QmlSettings::availableDecoders() const
         "vulkan",
 #if defined(Q_OS_LINUX)
         "vaapi",
+        "cuda",
 #elif defined(Q_OS_MACOS)
         "videotoolbox",
 #elif defined(Q_OS_WIN)
         "d3d11va",
+        "cuda",
 #endif
     };
     QStringList out = {"none"};
@@ -1478,7 +1703,7 @@ QStringList QmlSettings::availableDecoders() const
         if (hw_dev == AV_HWDEVICE_TYPE_NONE)
             break;
         const QString name = QString::fromUtf8(av_hwdevice_get_type_name(hw_dev));
-        if (allowed.contains(name))
+        if (allowed.contains(name) && hwDecoderRuntimeAvailable(name))
             out.append(name);
     }
     out.append("auto");
@@ -1640,6 +1865,7 @@ QString QmlSettings::changeControllerKey(int button, int key)
 {
     Qt::Key qt_key = Qt::Key(key);
     settings->SetControllerButtonMapping(button, qt_key);
+    emit controllerMappingChanged(); // Refresh the list, otherwise it still holds the old mapping and "Reset All Keys" may not update it
     return QKeySequence(qt_key).toString();
 }
 
@@ -1664,6 +1890,8 @@ void QmlSettings::refreshAllKeys()
     emit disconnectActionChanged();
     emit suspendActionChanged();
     emit logVerboseChanged();
+    emit logSanitizeChanged();
+    emit vSyncEnabledChanged();
     emit hapticOverrideChanged();
     emit rumbleHapticsIntensityChanged();
     emit buttonsByPositionChanged();
@@ -1700,12 +1928,17 @@ void QmlSettings::refreshAllKeys()
     emit audioOutDeviceChanged();
     emit audioInDeviceChanged();
     emit wifiDroppedNotifChanged();
+    emit portGuessingEnabledChanged();
+    emit portGuessCountChanged();
+    emit portGuessSocketCountChanged();
     emit decoderChanged();
     emit windowTypeChanged();
     emit customResolutionWidthChanged();
     emit customResolutionHeightChanged();
     emit sZoomFactorChanged();
     emit videoPresetChanged();
+    emit rendererBackendChanged();
+    emit vulkanDeferredSwapChanged();
     emit autoConnectMacChanged();
     emit audioDevicesChanged();
     emit registeredHostsChanged();
@@ -1713,6 +1946,10 @@ void QmlSettings::refreshAllKeys()
     emit psnRefreshTokenChanged();
     emit psnAuthTokenExpiryChanged();
     emit psnAccountIdChanged();
+    emit mouseTouchEnabledChanged();
+    emit keyboardEnabledChanged();
+    emit dpadTouchEnabledChanged();
+    emit iDROnFECFailureEnabledChanged();
     emit dpadTouchIncrementChanged();
     emit dpadTouchShortcut1Changed();
     emit dpadTouchShortcut2Changed();
@@ -1724,7 +1961,7 @@ void QmlSettings::refreshAllKeys()
     emit streamMenuShortcut3Changed();
     emit streamMenuShortcut4Changed();
     emit controllerMappingChanged();
-    emit packetLossMaxChanged();
+    emit packetLossReportedMaxChanged();
     emit currentProfileChanged();
     emit profilesChanged();
     refreshAllPlaceboKeys();
@@ -1732,11 +1969,16 @@ void QmlSettings::refreshAllKeys()
 
 void QmlSettings::refreshAllPlaceboKeys()
 {
+    emit directFrameMappingChanged();
     emit placeboUpscalerChanged();
     emit placeboPlaneUpscalerChanged();
     emit placeboDownscalerChanged();
     emit placeboPlaneDownscalerChanged();
     emit placeboFrameMixerChanged();
+    emit placeboDeinterlaceEnabledChanged();
+    emit placeboDeinterlacePresetChanged();
+    emit placeboDeinterlaceAlgorithmChanged();
+    emit placeboDeinterlaceSkipSpatialChanged();
     emit placeboAntiringingStrengthChanged();
     emit placeboDebandEnabledChanged();
     emit placeboDebandPresetChanged();

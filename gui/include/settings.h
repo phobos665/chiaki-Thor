@@ -63,7 +63,14 @@ enum class PlaceboPreset {
 	Fast,
 	Default,
 	HighQuality,
+	HighQualitySpatial,
+	HighQualityAdvancedSpatial,
 	Custom
+};
+
+enum class RenderBackend {
+	Vulkan,
+	OpenGL
 };
 
 enum class WindowType {
@@ -86,7 +93,10 @@ enum class PlaceboUpscaler {
 	Lanczos,
 	EwaLanczos,
 	EwaLanczosSharp,
-	EwaLanczos4Sharpest
+	EwaLanczos4Sharpest,
+	FSR,
+	FSRCNNX8,
+	FSRCNNX16
 };
 
 enum class PlaceboDownscaler {
@@ -107,6 +117,17 @@ enum class PlaceboFrameMixer {
 	Hermite,
 	Linear,
 	Cubic
+};
+
+enum class PlaceboDeinterlacePreset {
+	Default,
+};
+
+enum class PlaceboDeinterlaceAlgorithm {
+	Weave,
+	Bob,
+	Yadif,
+	Bwdif,
 };
 
 enum class PlaceboDebandPreset {
@@ -237,6 +258,10 @@ class Settings : public QObject
 
 		bool GetLogVerbose() const 				{ return settings.value("settings/log_verbose", false).toBool(); }
 		void SetLogVerbose(bool enabled)		{ settings.setValue("settings/log_verbose", enabled); }
+		bool GetLogSanitize() const            { return settings.value("settings/log_sanitize", true).toBool(); }
+		void SetLogSanitize(bool enabled)      { settings.setValue("settings/log_sanitize", enabled); }
+		bool GetVSyncEnabled() const           { return settings.value("settings/vsync", false).toBool(); }
+		void SetVSyncEnabled(bool enabled)     { settings.setValue("settings/vsync", enabled); }
 		uint32_t GetLogLevelMask();
 
 		bool GetHideCursor() const				{ return settings.value("settings/hide_cursor", true).toBool(); }
@@ -273,6 +298,9 @@ class Settings : public QObject
 
 		bool GetFullscreenDoubleClickEnabled() const	   { return settings.value("settings/fullscreen_doubleclick", false).toBool(); }
 		void SetFullscreenDoubleClickEnabled(bool enabled) { settings.setValue("settings/fullscreen_doubleclick", enabled); }
+
+		bool GetIDROnFECFailureEnabled() const	   { return settings.value("settings/idr_on_fec_failure", false).toBool(); }
+		void SetIDROnFECFailureEnabled(bool enabled) { settings.setValue("settings/idr_on_fec_failure", enabled); }
 
 		float GetHapticOverride() const 			{ return settings.value("settings/haptic_override", 1.0).toFloat(); }
 		void SetHapticOverride(float override)	{ settings.setValue("settings/haptic_override", override); }
@@ -331,6 +359,10 @@ class Settings : public QObject
 
 		QString GetHardwareDecoder() const;
 		void SetHardwareDecoder(const QString &hw_decoder);
+		bool GetUseZeroCopy() const { return settings.value("settings/use_zero_copy", true).toBool(); }
+		void SetUseZeroCopy(bool enabled) { settings.setValue("settings/use_zero_copy", enabled); }
+		bool GetVulkanDeferredSwap() const { return settings.value("settings/vulkan_deferred_swap", false).toBool(); }
+		void SetVulkanDeferredSwap(bool enabled) { settings.setValue("settings/vulkan_deferred_swap", enabled); }
 
 		WindowType GetWindowType() const;
 		void SetWindowType(WindowType type);
@@ -344,11 +376,19 @@ class Settings : public QObject
 		PlaceboPreset GetPlaceboPreset() const;
 		void SetPlaceboPreset(PlaceboPreset preset);
 
+		RenderBackend GetRenderBackend() const;
+		void SetRenderBackend(RenderBackend backend);
+		// Set while Vulkan starts up and cleared once it has shown a frame, so a launch that
+		// crashed inside the Vulkan driver or a Vulkan layer can be told apart on the next one
+		bool GetVulkanStartupPending() const { return settings.value("settings/vulkan_startup_pending", false).toBool(); }
+		void SetVulkanStartupPending(bool pending) { settings.setValue("settings/vulkan_startup_pending", pending); }
+		void Sync();
+
 		float GetZoomFactor() const;
 		void SetZoomFactor(float factor);
 
-		float GetPacketLossMax() const;
-		void SetPacketLossMax(float factor);
+		float GetPacketLossReportedMax() const;
+		void SetPacketLossReportedMax(float reported_max);
 
 		RegisteredHost GetAutoConnectHost() const;
 		void SetAutoConnectHost(const QByteArray &mac);
@@ -377,6 +417,13 @@ class Settings : public QObject
 
 		uint GetWifiDroppedNotif() const;
 		void SetWifiDroppedNotif(uint percent);
+
+		bool GetPortGuessingEnabled() const;
+		void SetPortGuessingEnabled(bool enabled);
+		int GetPortGuessCount() const;
+		void SetPortGuessCount(int count);
+		int GetPortGuessSocketCount() const;
+		void SetPortGuessSocketCount(int count);
 
 		QString GetPsnAuthToken() const;
 		void SetPsnAuthToken(QString auth_token);
@@ -471,7 +518,20 @@ class Settings : public QObject
 		void SetPlaceboPlaneDownscaler(PlaceboDownscaler downscaler);
 
 		PlaceboFrameMixer GetPlaceboFrameMixer() const;
+		bool GetDirectFrameMapping() const { return settings.value("settings/direct_frame_mapping", true).toBool(); }
+		void SetDirectFrameMapping(bool enabled) { settings.setValue("settings/direct_frame_mapping", enabled); }
 		void SetPlaceboFrameMixer(PlaceboFrameMixer frame_mixer);
+
+		bool GetPlaceboDeinterlaceEnabled() const;
+		void SetPlaceboDeinterlaceEnabled(bool enabled);
+		PlaceboDeinterlacePreset GetPlaceboDeinterlacePreset() const;
+		void SetPlaceboDeinterlacePreset(PlaceboDeinterlacePreset preset);
+		PlaceboDeinterlaceAlgorithm GetPlaceboDeinterlaceAlgorithm() const;
+		void SetPlaceboDeinterlaceAlgorithm(PlaceboDeinterlaceAlgorithm algorithm);
+		bool GetPlaceboDeinterlaceSkipSpatial() const;
+		void SetPlaceboDeinterlaceSkipSpatial(bool skip);
+		QString GetPlaceboDeinterlacePresetValue() const;
+		QString GetPlaceboDeinterlaceAlgorithmValue() const;
 
 		float GetPlaceboAntiringingStrength() const;
 		void SetPlaceboAntiringingStrength(float strength);

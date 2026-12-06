@@ -10,9 +10,9 @@ import android.view.MotionEvent
 import android.view.View
 import com.metallic.chiaki.R
 import com.metallic.chiaki.lib.ControllerState
-import io.reactivex.Observable
-import io.reactivex.subjects.BehaviorSubject
-import io.reactivex.subjects.Subject
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlin.math.max
 
 class TouchpadView @JvmOverloads constructor(
@@ -59,9 +59,8 @@ class TouchpadView @JvmOverloads constructor(
 	}
 	private val pointerTouches = mutableMapOf<Int, Touch>()
 
-	private val stateSubject: Subject<ControllerState>
-		= BehaviorSubject.create<ControllerState>().also { it.onNext(state) }
-	val controllerState: Observable<ControllerState> get() = stateSubject
+	private val _controllerState = MutableStateFlow(state.copy())
+	val controllerState: StateFlow<ControllerState> get() = _controllerState.asStateFlow()
 
 	private var shortPressingTouches = listOf<Touch>()
 	private val shortButtonPressLiftRunnable = Runnable {
@@ -74,6 +73,17 @@ class TouchpadView @JvmOverloads constructor(
 	}
 
 	private var buttonHeld = false
+
+	/**
+	 * Whether to draw the touchpad graphic while it is touched.
+	 * Turned off when the whole screen is the touchpad, so the stream stays visible.
+	 */
+	var drawTouchFeedback = true
+		set(value)
+		{
+			field = value
+			invalidate()
+		}
 
 	init
 	{
@@ -88,7 +98,7 @@ class TouchpadView @JvmOverloads constructor(
 	override fun onDraw(canvas: Canvas)
 	{
 		super.onDraw(canvas)
-		if(pointerTouches.values.find { !it.lifted } == null)
+		if(!drawTouchFeedback || pointerTouches.values.find { !it.lifted } == null)
 			return
 		val drawable = if(state.buttons and ControllerState.BUTTON_TOUCHPAD != 0U) drawablePressed else drawableIdle
 		drawable?.setBounds(paddingLeft, paddingTop, width - paddingRight, height - paddingBottom)
@@ -163,6 +173,6 @@ class TouchpadView @JvmOverloads constructor(
 	private fun triggerStateChanged()
 	{
 		invalidate()
-		stateSubject.onNext(state)
+		_controllerState.value = state.copy()
 	}
 }

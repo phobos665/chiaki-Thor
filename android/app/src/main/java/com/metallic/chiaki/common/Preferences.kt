@@ -11,8 +11,9 @@ import com.metallic.chiaki.lib.Codec
 import com.metallic.chiaki.lib.ConnectVideoProfile
 import com.metallic.chiaki.lib.VideoFPSPreset
 import com.metallic.chiaki.lib.VideoResolutionPreset
-import io.reactivex.Observable
-import io.reactivex.subjects.BehaviorSubject
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlin.math.max
 import kotlin.math.min
 
@@ -52,7 +53,7 @@ class Preferences(context: Context)
 	private val sharedPreferenceChangeListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
 		when(key)
 		{
-			resolutionKey -> bitrateAutoSubject.onNext(bitrateAuto)
+			resolutionKey -> _bitrateAutoFlow.value = bitrateAuto
 		}
 	}.also { sharedPreferences.registerOnSharedPreferenceChangeListener(it) }
 
@@ -118,8 +119,8 @@ class Preferences(context: Context)
 		get() = sharedPreferences.getInt(bitrateKey, 0).let { if(it == 0) null else validateBitrate(it) }
 		set(value) { sharedPreferences.edit().putInt(bitrateKey, if(value != null) validateBitrate(value) else 0).apply() }
 	val bitrateAuto get() = videoProfileDefaultBitrate.bitrate
-	private val bitrateAutoSubject by lazy { BehaviorSubject.createDefault(bitrateAuto) }
-	val bitrateAutoObservable: Observable<Int> get() = bitrateAutoSubject
+	private val _bitrateAutoFlow by lazy { MutableStateFlow(bitrateAuto) }
+	val bitrateAutoFlow: StateFlow<Int> get() = _bitrateAutoFlow.asStateFlow()
 
 	val codecKey get() = resources.getString(R.string.preferences_codec_key)
 	var codec
@@ -137,6 +138,11 @@ class Preferences(context: Context)
 			it.copy(bitrate = bitrate)
 	}
 
+	val touchpadFullscreenEnabledKey get() = resources.getString(R.string.preferences_touchpad_fullscreen_enabled_key)
+	var touchpadFullscreenEnabled
+		get() = sharedPreferences.getBoolean(touchpadFullscreenEnabledKey, false)
+		set(value) { sharedPreferences.edit().putBoolean(touchpadFullscreenEnabledKey, value).apply() }
+
 	// Button Mapping
 	fun getButtonMapping(buttonKey: String): Int =
 		sharedPreferences.getInt("button_mapping_$buttonKey", getDefaultButtonMapping(buttonKey))
@@ -153,29 +159,11 @@ class Preferences(context: Context)
 
 	fun resetButtonMappingsToDefault()
 	{
-		val buttons = listOf("cross", "moon", "box", "pyramid", "l1", "r1", "l2", "r2", 
-			"l3", "r3", "options", "share", "ps", "touchpad")
-		buttons.forEach { buttonKey ->
-			saveButtonMapping(buttonKey, getDefaultButtonMapping(buttonKey))
+		MappableInput.values().forEach {
+			saveButtonMapping(it.key, getDefaultButtonMapping(it.key))
 		}
 	}
 
-	private fun getDefaultButtonMapping(buttonKey: String): Int = when(buttonKey)
-	{
-		"cross" -> android.view.KeyEvent.KEYCODE_BUTTON_A
-		"moon" -> android.view.KeyEvent.KEYCODE_BUTTON_B
-		"box" -> android.view.KeyEvent.KEYCODE_BUTTON_X
-		"pyramid" -> android.view.KeyEvent.KEYCODE_BUTTON_Y
-		"l1" -> android.view.KeyEvent.KEYCODE_BUTTON_L1
-		"r1" -> android.view.KeyEvent.KEYCODE_BUTTON_R1
-		"l2" -> android.view.KeyEvent.KEYCODE_BUTTON_L2
-		"r2" -> android.view.KeyEvent.KEYCODE_BUTTON_R2
-		"l3" -> android.view.KeyEvent.KEYCODE_BUTTON_THUMBL
-		"r3" -> android.view.KeyEvent.KEYCODE_BUTTON_THUMBR
-		"options" -> android.view.KeyEvent.KEYCODE_BUTTON_START
-		"share" -> android.view.KeyEvent.KEYCODE_BUTTON_SELECT
-		"ps" -> android.view.KeyEvent.KEYCODE_BUTTON_MODE
-		"touchpad" -> android.view.KeyEvent.KEYCODE_BUTTON_C
-		else -> -1
-	}
+	private fun getDefaultButtonMapping(buttonKey: String): Int =
+		MappableInput.fromKey(buttonKey)?.defaultKeyCode ?: -1
 }
