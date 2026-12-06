@@ -12,13 +12,18 @@
 #include "../../lib/src/utils.h"
 
 #include <QKeyEvent>
+#include <QMutexLocker>
 #include <QtMath>
+#include <atomic>
+
+#include <algorithm>
 
 #include <cstring>
 
 #define SETSU_UPDATE_INTERVAL_MS 4
 #define STEAMDECK_UPDATE_INTERVAL_MS 4
 #define STEAMDECK_HAPTIC_INTERVAL_MS 10 // check every interval
+#define STEAMDECK_HAPTIC_CONNECT_DELAY_MS 1100
 #define NEW_DPAD_TOUCH_INTERVAL_MS 500
 #define DPAD_TOUCH_UPDATE_INTERVAL_MS 10
 #define STEAMDECK_HAPTIC_PACKETS_PER_ANALYSIS 4 // send packets every interval * packets per analysis
@@ -41,6 +46,193 @@
 #endif
 #if CHIAKI_GUI_ENABLE_SPEEX
 #define ECHO_QUEUE_MAX 40
+#endif
+
+#if CHIAKI_GUI_ENABLE_STEAMDECK_NATIVE
+class SdeckHapticsWorker : public QObject
+{
+	public:
+		SdeckHapticsWorker(SDeck *sdeck, QMutex *sdeck_mutex, ChiakiLog *log)
+			: sdeck(sdeck), sdeck_mutex(sdeck_mutex), log(log)
+		{
+		}
+
+		~SdeckHapticsWorker() override
+		{
+			Stop();
+		}
+
+		bool Start()
+		{
+			if(running || !sdeck || !sdeck_mutex)
+				return false;
+
+			const int num_channels = 2; // Left and right haptics
+			const uint32_t samples_per_packet = 120 * sizeof(uint8_t) / (2.0 * sizeof(int16_t));
+			sdeck_queue_segment = samples_per_packet * STEAMDECK_HAPTIC_PACKETS_PER_ANALYSIS;
+			{
+				QMutexLocker locker(sdeck_mutex);
+				if(sdeck_haptic_init(sdeck, sdeck_queue_segment) < 0)
+				{
+					CHIAKI_LOGE(log, "Steam Deck Haptics Audio could not be connected :(");
+					sdeck_haptic_fini(sdeck);
+					return false;
+				}
+			}
+
+			sdeck_haptics_senderl = static_cast<int16_t *>(calloc(sdeck_queue_segment, sizeof(int16_t)));
+			if(!sdeck_haptics_senderl)
+			{
+				CHIAKI_LOGE(log, "Steam Deck Haptics senderl buf could not be allocated :(");
+				sdeck_haptic_fini(sdeck);
+				return false;
+			}
+			sdeck_haptics_senderr = static_cast<int16_t *>(calloc(sdeck_queue_segment, sizeof(int16_t)));
+			if(!sdeck_haptics_senderr)
+			{
+				CHIAKI_LOGE(log, "Steam Deck Haptics senderr buf could not be allocated :(");
+				sdeck_haptic_fini(sdeck);
+				free(sdeck_haptics_senderl);
+				sdeck_haptics_senderl = nullptr;
+				return false;
+			}
+
+			CHIAKI_LOGI(log,
+			            "Steam Deck Haptics Audio opened with %d channels @ %d Hz with %u samples per audio analysis.",
+			            num_channels,
+			            STEAMDECK_HAPTIC_SAMPLING_RATE,
+			            sdeck_queue_segment);
+			sdeck_hapticl.reserve(20);
+			sdeck_hapticr.reserve(20);
+			sdeck_last_haptic = chiaki_time_now_monotonic_ms();
+			running = true;
+
+			timer = new QTimer(this);
+			connect(timer, &QTimer::timeout, this, [this] {
+				ProcessQueuedHaptics();
+			});
+			timer->start(STEAMDECK_HAPTIC_PACKETS_PER_ANALYSIS * STEAMDECK_HAPTIC_INTERVAL_MS);
+			return true;
+		}
+
+		void Stop()
+		{
+			running = false;
+			if(timer)
+			{
+				timer->stop();
+				delete timer;
+				timer = nullptr;
+			}
+			sdeck_hapticl.clear();
+			sdeck_hapticr.clear();
+			if(sdeck_haptics_senderl)
+			{
+				free(sdeck_haptics_senderl);
+				sdeck_haptics_senderl = nullptr;
+			}
+			if(sdeck_haptics_senderr)
+			{
+				free(sdeck_haptics_senderr);
+				sdeck_haptics_senderr = nullptr;
+			}
+		}
+
+		void EnqueueHaptics(haptic_packet_t packetl, haptic_packet_t packetr)
+		{
+			if(!running)
+				return;
+			sdeck_hapticl.enqueue(packetl);
+			sdeck_hapticr.enqueue(packetr);
+		}
+
+	private:
+		void ProcessQueuedHaptics()
+		{
+			if(!running || !sdeck_haptics_senderl || !sdeck_haptics_senderr)
+				return;
+
+			haptic_packet_t haptic_packetl = {}, haptic_packetr = {};
+			bool changedl = false, changedr = false;
+			for(uint64_t i = 0; i < STEAMDECK_HAPTIC_PACKETS_PER_ANALYSIS; i++)
+			{
+				uint64_t current_tick = sdeck_last_haptic + i * STEAMDECK_HAPTIC_INTERVAL_MS;
+				if(!sdeck_hapticl.isEmpty())
+				{
+					uint64_t next_timestamp = sdeck_hapticl.head().timestamp;
+					if(next_timestamp > (current_tick + STEAMDECK_HAPTIC_INTERVAL_MS))
+						memset(sdeck_haptics_senderl + 30 * i, 0, 30 * sizeof(int16_t));
+					else
+					{
+						haptic_packetl = sdeck_hapticl.dequeue();
+						memcpy(sdeck_haptics_senderl + 30 * i, haptic_packetl.haptic_packet, 30 * sizeof(int16_t));
+						changedl = true;
+					}
+				}
+				else
+					memset(sdeck_haptics_senderl + 30 * i, 0, 30 * sizeof(int16_t));
+
+				if(!sdeck_hapticr.isEmpty())
+				{
+					uint64_t next_timestamp = sdeck_hapticr.head().timestamp;
+					if(next_timestamp > (current_tick + STEAMDECK_HAPTIC_INTERVAL_MS))
+						memset(sdeck_haptics_senderr + 30 * i, 0, 30 * sizeof(int16_t));
+					else
+					{
+						haptic_packetr = sdeck_hapticr.dequeue();
+						memcpy(sdeck_haptics_senderr + 30 * i, haptic_packetr.haptic_packet, 30 * sizeof(int16_t));
+						changedr = true;
+					}
+				}
+				else
+					memset(sdeck_haptics_senderr + 30 * i, 0, 30 * sizeof(int16_t));
+			}
+
+			if(!changedl || sdeck_skipl)
+				sdeck_skipl = false;
+			else
+			{
+				int intervals = 0;
+				{
+					QMutexLocker locker(sdeck_mutex);
+					intervals = play_pcm_haptic(sdeck, TRACKPAD_LEFT, sdeck_haptics_senderl, sdeck_queue_segment, STEAMDECK_HAPTIC_SAMPLING_RATE);
+				}
+				if(intervals < 0)
+					CHIAKI_LOGE(log, "Failed to submit haptics audio to SteamDeck");
+				else if(intervals == 2)
+					sdeck_skipl = true;
+			}
+			if(!changedr || sdeck_skipr)
+				sdeck_skipr = false;
+			else
+			{
+				int intervals = 0;
+				{
+					QMutexLocker locker(sdeck_mutex);
+					intervals = play_pcm_haptic(sdeck, TRACKPAD_RIGHT, sdeck_haptics_senderr, sdeck_queue_segment, STEAMDECK_HAPTIC_SAMPLING_RATE);
+				}
+				if(intervals < 0)
+					CHIAKI_LOGE(log, "Failed to submit haptics audio to SteamDeck");
+				else if(intervals == 2)
+					sdeck_skipr = true;
+			}
+			sdeck_last_haptic = chiaki_time_now_monotonic_ms();
+		}
+
+		SDeck *sdeck = nullptr;
+		QMutex *sdeck_mutex = nullptr;
+		ChiakiLog *log = nullptr;
+		QTimer *timer = nullptr;
+		QQueue<haptic_packet_t> sdeck_hapticl;
+		QQueue<haptic_packet_t> sdeck_hapticr;
+		int16_t *sdeck_haptics_senderl = nullptr;
+		int16_t *sdeck_haptics_senderr = nullptr;
+		int sdeck_queue_segment = 0;
+		uint64_t sdeck_last_haptic = 0;
+		bool sdeck_skipl = false;
+		bool sdeck_skipr = false;
+		bool running = false;
+};
 #endif
 
 static bool isLocalAddress(QString host)
@@ -89,6 +281,7 @@ StreamSessionConnectInfo::StreamSessionConnectInfo(
 	audio_out_device = settings->GetAudioOutDevice();
 	audio_in_device = settings->GetAudioInDevice();
 	log_level_mask = settings->GetLogLevelMask();
+	log_sanitize = settings->GetLogSanitize();
 	audio_volume = settings->GetAudioVolume();
 	log_file = CreateLogFilename();
 	// local connection
@@ -107,14 +300,19 @@ StreamSessionConnectInfo::StreamSessionConnectInfo(
 	this->fullscreen = fullscreen;
 	this->zoom = zoom;
 	this->stretch = stretch;
-	this->keyboard_controller_enabled = settings->GetKeyboardEnabled();
+	const bool keyboard_controller_enabled_setting = settings->GetKeyboardEnabled();
+	this->keyboard_controller_enabled = keyboard_controller_enabled_setting;
 	this->mouse_touch_enabled = settings->GetMouseTouchEnabled();
-	this->enable_keyboard = false; // TODO: from settings
+	this->enable_keyboard = false;
 	this->enable_dualsense = true;
+	this->enable_idr_on_fec_failure = settings->GetIDROnFECFailureEnabled();
 	this->rumble_haptics_intensity = settings->GetRumbleHapticsIntensity();
 	this->buttons_by_pos = settings->GetButtonsByPosition();
 	this->start_mic_unmuted = settings->GetStartMicUnmuted();
-	this->packet_loss_max = settings->GetPacketLossMax();
+	this->port_guessing_enabled = settings->GetPortGuessingEnabled();
+	this->port_guess_count = settings->GetPortGuessCount();
+	this->port_guess_socket_count = settings->GetPortGuessSocketCount();
+	this->packet_loss_max = settings->GetPacketLossReportedMax();
 	this->audio_video_disabled = settings->GetAudioVideoDisabled();
 	this->haptic_override = settings->GetHapticOverride();
 #if CHIAKI_GUI_ENABLE_STEAMDECK_NATIVE
@@ -163,7 +361,7 @@ static void FfmpegFrameCb(ChiakiFfmpegDecoder *decoder, void *user);
 
 StreamSession::StreamSession(const StreamSessionConnectInfo &connect_info, QObject *parent)
 	: QObject(parent),
-	log(this, connect_info.log_level_mask, connect_info.log_file),
+		log(this, connect_info.log_level_mask, connect_info.log_file, connect_info.log_sanitize),
 	ffmpeg_decoder(nullptr),
 #if CHIAKI_LIB_ENABLE_PI_DECODER
 	pi_decoder(nullptr),
@@ -174,13 +372,11 @@ StreamSession::StreamSession(const StreamSessionConnectInfo &connect_info, QObje
 	haptics_handheld(0),
 	session_started(false),
 #if CHIAKI_GUI_ENABLE_STEAMDECK_NATIVE
-	sdeck_haptics_senderl(nullptr),
-	sdeck_haptics_senderr(nullptr),
 	sdeck(nullptr),
 #endif
 #if CHIAKI_GUI_ENABLE_SPEEX
-	echo_resampler_buf(nullptr),
-	mic_resampler_buf(nullptr),
+		echo_resampler_buf(nullptr),
+		mic_resampler_buf(nullptr),
 #endif
 	haptics_resampler_buf(nullptr),
 	holepunch_session(nullptr),
@@ -194,6 +390,9 @@ StreamSession::StreamSession(const StreamSessionConnectInfo &connect_info, QObje
 	connected = false;
 	muted = true;
 	mic_connected = false;
+	port_guessing_enabled = connect_info.port_guessing_enabled;
+	port_guess_count = connect_info.port_guess_count;
+	port_guess_socket_count = connect_info.port_guess_socket_count;
 #ifdef Q_OS_MACOS
 	mic_authorization = false;
 #endif
@@ -204,6 +403,7 @@ StreamSession::StreamSession(const StreamSessionConnectInfo &connect_info, QObje
 	input_block = 0;
 	player_index = 0;
 	memset(led_color, 0, sizeof(led_color));
+	packet_loss_max = connect_info.packet_loss_max;
 	ChiakiErrorCode err;
 #if CHIAKI_LIB_ENABLE_PI_DECODER
 	if(connect_info.decoder == Decoder::Pi)
@@ -221,6 +421,7 @@ StreamSession::StreamSession(const StreamSessionConnectInfo &connect_info, QObje
 		err = chiaki_ffmpeg_decoder_init(ffmpeg_decoder,
 				chiaki_log_sniffer_get_log(&sniffer),
 				chiaki_target_is_ps5(connect_info.target) ? connect_info.video_profile.codec : CHIAKI_CODEC_H264,
+				connect_info.video_profile.max_fps,
 				connect_info.hw_decoder.isEmpty() ? NULL : connect_info.hw_decoder.toUtf8().constData(),
 				connect_info.hw_device_ctx, FfmpegFrameCb, this);
 		if(err != CHIAKI_ERR_SUCCESS)
@@ -271,6 +472,7 @@ StreamSession::StreamSession(const StreamSessionConnectInfo &connect_info, QObje
 	chiaki_connect_info.video_profile = connect_info.video_profile;
 	chiaki_connect_info.video_profile_auto_downgrade = true;
 	chiaki_connect_info.enable_keyboard = false;
+	chiaki_connect_info.enable_idr_on_fec_failure = connect_info.enable_idr_on_fec_failure;
 	chiaki_connect_info.enable_dualsense = connect_info.enable_dualsense;
 	chiaki_connect_info.packet_loss_max = connect_info.packet_loss_max;
 	chiaki_connect_info.auto_regist = connect_info.auto_regist;
@@ -389,6 +591,21 @@ StreamSession::StreamSession(const StreamSessionConnectInfo &connect_info, QObje
 
 #if CHIAKI_GUI_ENABLE_SDL_GAMECONTROLLER
 	connect(ControllerManager::GetInstance(), &ControllerManager::AvailableControllersUpdated, this, &StreamSession::UpdateGamepads);
+	connect(ControllerManager::GetInstance(), &ControllerManager::AudioOutputDeviceAdded, this, [this](const QString &name) {
+		// haptics_resampler_buf is only allocated when DualSense features are on
+		if(haptics_output > 0 || !haptics_resampler_buf || !name.contains(DUALSENSE_AUDIO_DEVICE_NEEDLE))
+			return;
+		for(auto controller : controllers)
+		{
+			if(controller->IsDualSense() || controller->IsDualSenseEdge())
+			{
+				// Restart the retries rather than trying once: the device may not open for a
+				// moment after it appears, and the retries from connecting may have run out
+				WaitHaptics();
+				return;
+			}
+		}
+	});
 	connect(this, &StreamSession::DualSenseIntensityChanged, ControllerManager::GetInstance(), &ControllerManager::SetDualSenseIntensity);
 	if(connect_info.buttons_by_pos)
 		ControllerManager::GetInstance()->SetButtonsByPos();
@@ -432,7 +649,12 @@ StreamSession::StreamSession(const StreamSessionConnectInfo &connect_info, QObje
 
 		auto sdeck_timer = new QTimer(this);
 		connect(sdeck_timer, &QTimer::timeout, this, [this]{
-			sdeck_read(sdeck, SessionSDeckCb, this);
+			if (!sdeck_mutex.tryLock())
+				return;
+			{
+				sdeck_read(sdeck, SessionSDeckCb, this);
+			}
+			sdeck_mutex.unlock();
 			if(sdeck_orient_dirty)
 			{
 				chiaki_orientation_tracker_apply_to_controller_state(&sdeck_orient_tracker, &sdeck_state);
@@ -452,14 +674,13 @@ StreamSession::StreamSession(const StreamSessionConnectInfo &connect_info, QObje
 		if(sdeck)
 		{
 			haptics_handheld++;
-			QTimer::singleShot(1100, this, &StreamSession::ConnectSdeckHaptics);
+			QTimer::singleShot(STEAMDECK_HAPTIC_CONNECT_DELAY_MS, this, &StreamSession::ConnectSdeckHaptics);
 		}
 #endif
 		rumble_haptics_intensity = connect_info.rumble_haptics_intensity;
 		ConnectRumbleHaptics();
 	}
 	UpdateGamepads();
-
 	QTimer *packet_loss_timer = new QTimer(this);
 	packet_loss_timer->setInterval(200);
 	packet_loss_timer->start();
@@ -475,17 +696,53 @@ StreamSession::StreamSession(const StreamSessionConnectInfo &connect_info, QObje
 			average_packet_loss = packet_loss;
 			emit AveragePacketLossChanged();
 		}
+		if(session.stream_connection.video_receiver)
+		{
+			int32_t total = chiaki_video_receiver_get_frames_lost_total(session.stream_connection.video_receiver);
+			if(total > pending_frames_lost)
+			{
+				frames_lost += total - pending_frames_lost;
+				emit FramesLostChanged();
+			}
+			pending_frames_lost = total;
+		}
 	});
+
+	StartAudioOutDrainThread();
 }
 
 StreamSession::~StreamSession()
 {
+	mic_active.storeRelaxed(false);
+	StopAudioOutDrainThread();
 	if(audio_out)
 		SDL_CloseAudioDevice(audio_out);
+	{
+		QMutexLocker locker(&audio_out_ring_mutex);
+		audio_out_ring_buf.clear();
+		audio_out_ring_read_pos = 0;
+		audio_out_ring_write_pos = 0;
+		audio_out_ring_fill = 0;
+		audio_out_overflow_logged = false;
+	}
 	if(audio_in)
 		SDL_CloseAudioDevice(audio_in);
+
+#if CHIAKI_GUI_ENABLE_STEAMDECK_NATIVE
+	StopSdeckHaptics();
+#endif
+
+	// Prepare log for shutdown BEFORE joining session threads
+	// This prevents crashes from log callbacks during shutdown
+	log.PrepareShutdown();
+
 	if(session_started)
+	{
+		// Quitting the app while streaming (Cmd-Q, for one) deletes the session without Stop()
+		// first, and the join then waited forever for a session nothing had told to stop
+		chiaki_session_stop(&session);
 		chiaki_session_join(&session);
+	}
 	chiaki_session_fini(&session);
 	chiaki_opus_decoder_fini(&opus_decoder);
 	chiaki_opus_encoder_fini(&opus_encoder);
@@ -535,18 +792,6 @@ StreamSession::~StreamSession()
 		free(haptics_resampler_buf);
 		haptics_resampler_buf = nullptr;
 	}
-#if CHIAKI_GUI_ENABLE_STEAMDECK_NATIVE
-	if (sdeck_haptics_senderl)
-	{
-		free(sdeck_haptics_senderl);
-		sdeck_haptics_senderl = nullptr;
-	}
-	if (sdeck_haptics_senderr)
-	{
-		free(sdeck_haptics_senderr);
-		sdeck_haptics_senderr = nullptr;
-	}
-#endif
 	if(mic_buf.buf)
 	{
 		free(mic_buf.buf);
@@ -555,6 +800,10 @@ StreamSession::~StreamSession()
 #if CHIAKI_GUI_ENABLE_SPEEX
 	if(speech_processing_enabled)
 	{
+		{
+			QMutexLocker locker(&echo_to_cancel_mutex);
+			echo_to_cancel.clear();
+		}
 		if(mic_resampler_buf)
 		{
 			free(mic_resampler_buf);
@@ -576,13 +825,14 @@ void StreamSession::Start()
 	ChiakiErrorCode err = chiaki_session_start(&session);
 	if(err != CHIAKI_ERR_SUCCESS)
 	{
-		session_started = true;
 		throw ChiakiException("Chiaki Session Start failed");
 	}
+	session_started = true;
 }
 
 void StreamSession::Stop()
 {
+	mic_active.storeRelaxed(false);
 	chiaki_session_stop(&session);
 }
 
@@ -615,9 +865,14 @@ void StreamSession::ToggleMute()
 #else
 		InitMic(2, opus_encoder.audio_header.rate);
 #endif
-		chiaki_session_connect_microphone(&session);
-		mic_connected = true;
-	}
+			if(!audio_in)
+			{
+				CHIAKI_LOGE(GetChiakiLog(), "Microphone initialization failed, leaving microphone muted");
+				return;
+			}
+			chiaki_session_connect_microphone(&session);
+			mic_connected = true;
+		}
 	chiaki_session_toggle_microphone(&session, muted);
 	if (muted)
 		muted = false;
@@ -953,7 +1208,12 @@ void StreamSession::UpdateGamepads()
 			{
 				haptics_handheld--;
 			}
-			QTimer::singleShot(1000, this, [this, controller] {
+			QTimer::singleShot(1000, this, [this, controller_id] {
+				// The controller may have been removed (and released) before this fires
+				// (e.g. a quick disconnect), so re-look it up instead of capturing a raw pointer.
+				auto controller = controllers.value(controller_id);
+				if(!controller)
+					return;
 				controller->ChangePlayerIndex(player_index);
 				controller->ChangeLEDColor(led_color);
 			});
@@ -975,9 +1235,33 @@ void StreamSession::UpdateGamepads()
 
 void StreamSession::WaitHaptics()
 {
+	haptics_retry_attempt = 0;
+	RetryHaptics(++haptics_retry_generation);
+}
+
+void StreamSession::RetryHaptics(quint64 generation)
+{
+	if(generation != haptics_retry_generation)
+		return;
 	ConnectHaptics();
-	if(!(this->haptics_output > 0))
-		QTimer::singleShot(14000, this, &StreamSession::ConnectHaptics);
+	if(this->haptics_output > 0)
+		return;
+	// The audio device can take a moment to open after it appears, so keep trying with a growing
+	// delay; one that appears later still is picked up when SDL reports it. A DualSense on battery
+	// has no audio device to wait for
+	bool possibly_wired_dualsense = false;
+	for(auto controller : controllers)
+	{
+		if((controller->IsDualSense() || controller->IsDualSenseEdge()) && !controller->IsWireless())
+		{
+			possibly_wired_dualsense = true;
+			break;
+		}
+	}
+	static const int retry_delays_ms[] = { 500, 1000, 1000, 2000, 2000, 4000, 4000 };
+	if(!possibly_wired_dualsense || haptics_retry_attempt >= std::size(retry_delays_ms))
+		return;
+	QTimer::singleShot(retry_delays_ms[haptics_retry_attempt++], this, [this, generation] { RetryHaptics(generation); });
 }
 
 void StreamSession::DpadSendFeedbackState()
@@ -1094,11 +1378,23 @@ void StreamSession::SendFeedbackState()
 
 void StreamSession::InitAudio(unsigned int channels, unsigned int rate)
 {
+	StopAudioOutDrainThread();
 	allow_unmute = true;
 	if(start_mic_unmuted)
 		ToggleMute();
 	if(audio_out)
+	{
 		SDL_CloseAudioDevice(audio_out);
+		audio_out = 0;
+	}
+	{
+		QMutexLocker locker(&audio_out_ring_mutex);
+		audio_out_ring_buf.clear();
+		audio_out_ring_read_pos = 0;
+		audio_out_ring_write_pos = 0;
+		audio_out_ring_fill = 0;
+		audio_out_overflow_logged = false;
+	}
 
 	SDL_AudioSpec spec = {0};
 	spec.freq = rate;
@@ -1125,9 +1421,22 @@ void StreamSession::InitAudio(unsigned int channels, unsigned int rate)
 	if(audio_out_device_name.isEmpty())
 		audio_out_device_name = "Auto";
 
-	audio_out_drain_queue = false;
+	if(obtained.format != spec.format || obtained.channels != spec.channels || obtained.freq != spec.freq)
+		CHIAKI_LOGW(log.GetChiakiLog(),
+			"Audio output '%s' opened with converted format %#x, %u channels @ %u Hz (requested %#x, %u channels @ %u Hz)",
+			qPrintable(audio_out_device_name), obtained.format, obtained.channels, obtained.freq, spec.format, spec.channels, spec.freq);
+
+	{
+		QMutexLocker locker(&audio_out_ring_mutex);
+		audio_out_ring_buf.resize((int)(audio_buffer_size * 8));
+		audio_out_ring_read_pos = 0;
+		audio_out_ring_write_pos = 0;
+		audio_out_ring_fill = 0;
+		audio_out_overflow_logged = false;
+	}
 
 	SDL_PauseAudioDevice(audio_out, 0);
+	StartAudioOutDrainThread();
 
 	CHIAKI_LOGI(log.GetChiakiLog(), "Audio Device '%s' opened with %u channels @ %d Hz, buffer size %u",
 				qPrintable(audio_out_device_name), obtained.channels, obtained.freq, obtained.size);
@@ -1135,14 +1444,46 @@ void StreamSession::InitAudio(unsigned int channels, unsigned int rate)
 
 void StreamSession::InitMic(unsigned int channels, unsigned int rate)
 {
-	if(audio_in)
-		SDL_CloseAudioDevice(audio_in);
-
-	mic_buf.buf = nullptr;
+	auto clear_mic_buffers = [this]() {
+		if(mic_buf.buf)
+		{
+			free(mic_buf.buf);
+			mic_buf.buf = nullptr;
+		}
+		{
+			QMutexLocker locker(&mic_ring_mutex);
+			mic_ring_buf.clear();
+			mic_ring_read_pos = 0;
+			mic_ring_write_pos = 0;
+			mic_ring_fill = 0;
+			mic_ring_drain_queued = false;
+			mic_ring_overflow_logged = false;
+		}
 #if CHIAKI_GUI_ENABLE_SPEEX
-	mic_resampler_buf = nullptr;
-	echo_resampler_buf = nullptr;
+		if(mic_resampler_buf)
+		{
+			free(mic_resampler_buf);
+			mic_resampler_buf = nullptr;
+		}
+		if(echo_resampler_buf)
+		{
+			free(echo_resampler_buf);
+			echo_resampler_buf = nullptr;
+		}
+		{
+			QMutexLocker locker(&echo_to_cancel_mutex);
+			echo_to_cancel.clear();
+		}
 #endif
+	};
+
+	if(audio_in)
+	{
+		SDL_CloseAudioDevice(audio_in);
+		audio_in = 0;
+	}
+
+	clear_mic_buffers();
 
 	mic_buf.current_byte = 0;
 	int16_t mic_buf_size = channels * MICROPHONE_SAMPLES;
@@ -1153,27 +1494,46 @@ void StreamSession::InitMic(unsigned int channels, unsigned int rate)
 		CHIAKI_LOGE(GetChiakiLog(), "Could not allocate memory for mic buf, aborting mic startup");
 		return;
 	}
+	{
+		QMutexLocker locker(&mic_ring_mutex);
+		mic_ring_buf.resize((int)(mic_buf.size_bytes * 8));
+		mic_ring_read_pos = 0;
+		mic_ring_write_pos = 0;
+		mic_ring_fill = 0;
+		mic_ring_drain_queued = false;
+		mic_ring_overflow_logged = false;
+	}
 
 #if CHIAKI_GUI_ENABLE_SPEEX
 	if(speech_processing_enabled)
 	{
-		SDL_AudioCVT cvt;
-		SDL_BuildAudioCVT(&cvt, AUDIO_S16SYS, 1, 48000, AUDIO_S16SYS, 2, 48000);
-		cvt.len = mic_buf.size_bytes;
-		mic_resampler_buf = (uint8_t*) calloc(cvt.len * cvt.len_mult, sizeof(uint8_t));
+		if(SDL_BuildAudioCVT(&mic_speex_cvt, AUDIO_S16SYS, 1, 48000, AUDIO_S16SYS, 2, 48000) < 0)
+		{
+			CHIAKI_LOGE(GetChiakiLog(), "Failed to build mic audio converter: %s", SDL_GetError());
+			clear_mic_buffers();
+			return;
+		}
+		mic_speex_cvt.len = mic_buf.size_bytes;
+		mic_resampler_buf = (uint8_t*) calloc(mic_speex_cvt.len * mic_speex_cvt.len_mult, sizeof(uint8_t));
 		if(!mic_resampler_buf)
 		{
 			CHIAKI_LOGE(GetChiakiLog(), "Mic resampler buf could not be created, aborting mic startup");
+			clear_mic_buffers();
 			return;
 		}
 
-		SDL_AudioCVT cvt2;
-		SDL_BuildAudioCVT(&cvt2, AUDIO_S16SYS, 2, 48000, AUDIO_S16SYS, 1, 48000);
-		cvt2.len = cvt.len * cvt.len_ratio;
-		echo_resampler_buf = (uint8_t*) calloc(cvt2.len * cvt2.len_mult, sizeof(uint8_t));
+		if(SDL_BuildAudioCVT(&echo_speex_cvt, AUDIO_S16SYS, 2, 48000, AUDIO_S16SYS, 1, 48000) < 0)
+		{
+			CHIAKI_LOGE(GetChiakiLog(), "Failed to build echo audio converter: %s", SDL_GetError());
+			clear_mic_buffers();
+			return;
+		}
+		echo_speex_cvt.len = mic_speex_cvt.len * mic_speex_cvt.len_ratio;
+		echo_resampler_buf = (uint8_t*) calloc(echo_speex_cvt.len * echo_speex_cvt.len_mult, sizeof(uint8_t));
 		if(!echo_resampler_buf)
 		{
 			CHIAKI_LOGE(GetChiakiLog(), "Echo resampler buf could not be created, aborting mic startup");
+			clear_mic_buffers();
 			return;
 		}
 	}
@@ -1186,8 +1546,7 @@ void StreamSession::InitMic(unsigned int channels, unsigned int rate)
 	spec.samples = audio_buffer_size / 4;
 	spec.callback = [](void *userdata, Uint8 *stream, int len) {
 		auto s = static_cast<StreamSession*>(userdata);
-		QByteArray data(reinterpret_cast<char*>(stream), len);
-		QMetaObject::invokeMethod(s, std::bind(&StreamSession::ReadMic, s, data));
+		s->QueueMicData(stream, (size_t)len);
 	};
 	spec.userdata = this;
 
@@ -1197,12 +1556,16 @@ void StreamSession::InitMic(unsigned int channels, unsigned int rate)
 	{
 		CHIAKI_LOGE(log.GetChiakiLog(), "Failed to open Microphone '%s': %s", qPrintable(audio_in_device_name), SDL_GetError());
 		if(audio_in_device_name.isEmpty())
+		{
+			clear_mic_buffers();
 			return;
+		}
 		audio_in_device_name.clear();
 		audio_in = SDL_OpenAudioDevice(nullptr, true, &spec, &obtained, false);
 		if(!audio_in)
 		{
 			CHIAKI_LOGE(log.GetChiakiLog(), "Failed to open default Microphone: %s", SDL_GetError());
+			clear_mic_buffers();
 			return;
 		}
 	}
@@ -1210,66 +1573,178 @@ void StreamSession::InitMic(unsigned int channels, unsigned int rate)
 	if(audio_in_device_name.isEmpty())
 		audio_in_device_name = "Auto";
 
+	if(obtained.format != spec.format || obtained.channels != spec.channels || obtained.freq != spec.freq)
+		CHIAKI_LOGW(log.GetChiakiLog(),
+			"Microphone '%s' opened with converted format %#x, %u channels @ %u Hz (requested %#x, %u channels @ %u Hz)",
+			qPrintable(audio_in_device_name), obtained.format, obtained.channels, obtained.freq, spec.format, spec.channels, spec.freq);
+
 	CHIAKI_LOGI(log.GetChiakiLog(), "Microphone '%s' opened with %u channels @ %u Hz, buffer size %u",
 			qPrintable(audio_in_device_name), obtained.channels, obtained.freq, obtained.size);
 }
 
+void StreamSession::QueueMicData(const uint8_t *micdata, size_t micdata_size)
+{
+	bool schedule_drain = false;
+	if(!mic_active.loadRelaxed())
+		return;
+
+	{
+		QMutexLocker locker(&mic_ring_mutex);
+		size_t capacity = (size_t)mic_ring_buf.size();
+		if(capacity == 0 || micdata_size == 0)
+			return;
+
+		if(micdata_size >= capacity)
+		{
+			micdata += micdata_size - capacity;
+			micdata_size = capacity;
+			mic_ring_read_pos = 0;
+			mic_ring_write_pos = 0;
+			mic_ring_fill = 0;
+		}
+		else if(micdata_size > capacity - mic_ring_fill)
+		{
+			size_t bytes_to_drop = micdata_size - (capacity - mic_ring_fill);
+			mic_ring_read_pos = (mic_ring_read_pos + bytes_to_drop) % capacity;
+			mic_ring_fill -= bytes_to_drop;
+			if(!mic_ring_overflow_logged)
+			{
+				CHIAKI_LOGW(log.GetChiakiLog(), "Mic ring buffer overflow, dropping stale captured audio");
+				mic_ring_overflow_logged = true;
+			}
+		}
+
+		size_t first_copy = qMin(micdata_size, capacity - mic_ring_write_pos);
+		memcpy(mic_ring_buf.data() + mic_ring_write_pos, micdata, first_copy);
+		if(micdata_size > first_copy)
+			memcpy(mic_ring_buf.data(), micdata + first_copy, micdata_size - first_copy);
+		mic_ring_write_pos = (mic_ring_write_pos + micdata_size) % capacity;
+		mic_ring_fill += micdata_size;
+
+		if(!mic_ring_drain_queued)
+		{
+			mic_ring_drain_queued = true;
+			schedule_drain = true;
+		}
+	}
+
+	if(schedule_drain)
+	{
+		QMetaObject::invokeMethod(this, [this]() {
+			DrainMicRingBuffer();
+		});
+	}
+}
+
+void StreamSession::DrainMicRingBuffer()
+{
+	while(true)
+	{
+		QByteArray micdata;
+		{
+			QMutexLocker locker(&mic_ring_mutex);
+			if(mic_ring_fill == 0)
+			{
+				mic_ring_drain_queued = false;
+				mic_ring_overflow_logged = false;
+				return;
+			}
+
+			size_t capacity = (size_t)mic_ring_buf.size();
+			size_t chunk_size = qMin(mic_ring_fill, capacity - mic_ring_read_pos);
+			micdata = QByteArray(mic_ring_buf.constData() + mic_ring_read_pos, (int)chunk_size);
+			mic_ring_read_pos = (mic_ring_read_pos + chunk_size) % capacity;
+			mic_ring_fill -= chunk_size;
+		}
+
+		if(!mic_active.loadRelaxed())
+		{
+			QMutexLocker locker(&mic_ring_mutex);
+			mic_ring_drain_queued = false;
+			mic_ring_buf.clear();
+			mic_ring_read_pos = 0;
+			mic_ring_write_pos = 0;
+			mic_ring_fill = 0;
+			mic_ring_overflow_logged = false;
+			return;
+		}
+
+		ReadMic(micdata);
+	}
+}
+
+#if CHIAKI_GUI_ENABLE_SPEEX
+bool StreamSession::ProcessMicFrame(int16_t *echo_buf)
+{
+	if(!speech_processing_enabled)
+	{
+		chiaki_opus_encoder_frame(mic_buf.buf, &opus_encoder);
+		return true;
+	}
+
+	SDL_AudioCVT cvt = mic_speex_cvt;
+	cvt.len = mic_buf.size_bytes;
+	cvt.buf = mic_resampler_buf;
+
+	QByteArray echo_data;
+	{
+		QMutexLocker locker(&echo_to_cancel_mutex);
+		if(!echo_to_cancel.isEmpty())
+			echo_data = echo_to_cancel.dequeue();
+	}
+
+	if(!echo_data.isEmpty())
+	{
+		auto echo = reinterpret_cast<const int16_t *>(echo_data.constData());
+		speex_echo_cancellation(echo_state, mic_buf.buf, echo, echo_buf);
+		speex_preprocess_run(preprocess_state, echo_buf);
+		memcpy(mic_resampler_buf, echo_buf, mic_buf.size_bytes);
+	}
+	else
+	{
+		speex_preprocess_run(preprocess_state, mic_buf.buf);
+		memcpy(mic_resampler_buf, mic_buf.buf, mic_buf.size_bytes);
+	}
+
+	if(SDL_ConvertAudio(&cvt) != 0)
+	{
+		CHIAKI_LOGE(log.GetChiakiLog(), "Failed to resample mic audio: %s", SDL_GetError());
+		return false;
+	}
+
+	chiaki_opus_encoder_frame(reinterpret_cast<int16_t *>(mic_resampler_buf), &opus_encoder);
+	return true;
+}
+#endif
+
 void StreamSession::ReadMic(const QByteArray &micdata)
 {
+	if(!mic_active.loadRelaxed())
+		return;
 #if CHIAKI_GUI_ENABLE_SPEEX
-	int16_t echo_buf[mic_buf.size_bytes / sizeof(int16_t)];
+	QByteArray echo_buf_storage(mic_buf.size_bytes, 0);
+	auto echo_buf = reinterpret_cast<int16_t *>(echo_buf_storage.data());
 #endif
+	const uint8_t *micdata_ptr = reinterpret_cast<const uint8_t *>(micdata.constData());
+	size_t micdata_size = (size_t)micdata.size();
 	uint32_t mic_bytes_left = mic_buf.size_bytes - mic_buf.current_byte;
 	// Don't send mic data if muted
 	if(muted)
 		return;
-	qint64 bytes_read = micdata.size();
-	const char * micdataread = micdata.constData();
+	size_t bytes_read = micdata_size;
 	if(bytes_read == 0)
 		return;
 	if(bytes_read < mic_bytes_left)
 	{
-		memcpy((uint8_t *)mic_buf.buf + mic_buf.current_byte, (uint8_t *)micdataread, bytes_read);
+		memcpy((uint8_t *)mic_buf.buf + mic_buf.current_byte, micdata_ptr, bytes_read);
 		mic_buf.current_byte += bytes_read;
 	}
 	else
 	{
-		memcpy((uint8_t *)mic_buf.buf + mic_buf.current_byte, (uint8_t *)micdataread, mic_bytes_left);
+		memcpy((uint8_t *)mic_buf.buf + mic_buf.current_byte, micdata_ptr, mic_bytes_left);
 #if CHIAKI_GUI_ENABLE_SPEEX
-		SDL_AudioCVT cvt;
-		if(speech_processing_enabled)
-		{
-			// change samples to stereo after processing with SPEEX
-			SDL_BuildAudioCVT(&cvt, AUDIO_S16SYS, 1, 48000, AUDIO_S16SYS, 2, 48000);
-			cvt.len = mic_buf.size_bytes;
-			cvt.buf = mic_resampler_buf;
-			if(!echo_to_cancel.isEmpty())
-			{
-				int16_t *echo = echo_to_cancel.dequeue();
-				speex_echo_cancellation(echo_state, mic_buf.buf, echo, echo_buf);
-				speex_preprocess_run(preprocess_state, echo_buf);
-				memcpy((uint8_t *)mic_resampler_buf, (uint8_t *)echo_buf, mic_buf.size_bytes);
-				if(SDL_ConvertAudio(&cvt) != 0)
-				{
-					CHIAKI_LOGE(log.GetChiakiLog(), "Failed to resample mic audio: %s", SDL_GetError());
-					return;
-				}
-				chiaki_opus_encoder_frame((int16_t *)mic_resampler_buf, &opus_encoder);
-			}
-			else
-			{
-				speex_preprocess_run(preprocess_state, (int16_t *)mic_buf.buf);
-				memcpy((uint8_t *)mic_resampler_buf, (uint8_t *)mic_buf.buf, mic_buf.size_bytes);
-				if(SDL_ConvertAudio(&cvt) != 0)
-				{
-					CHIAKI_LOGE(log.GetChiakiLog(), "Failed to resample mic audio: %s", SDL_GetError());
-					return;
-				}
-				chiaki_opus_encoder_frame((int16_t *)mic_resampler_buf, &opus_encoder);
-			}
-		}
-		else
-			chiaki_opus_encoder_frame(mic_buf.buf, &opus_encoder);
+		if(!ProcessMicFrame(echo_buf))
+			return;
 #else
 	    chiaki_opus_encoder_frame(mic_buf.buf, &opus_encoder);
 #endif
@@ -1277,37 +1752,10 @@ void StreamSession::ReadMic(const QByteArray &micdata)
 		uint32_t frames = bytes_read / mic_buf.size_bytes;
 		for (int i = 0; i < frames; i++)
 		{
-			memcpy((uint8_t *)mic_buf.buf, (uint8_t *)micdataread + mic_bytes_left + i * mic_buf.size_bytes, mic_buf.size_bytes);
+			memcpy((uint8_t *)mic_buf.buf, micdata_ptr + mic_bytes_left + i * mic_buf.size_bytes, mic_buf.size_bytes);
 #if CHIAKI_GUI_ENABLE_SPEEX
-		if(speech_processing_enabled)
-		{
-			if(!echo_to_cancel.isEmpty())
-			{
-				int16_t *echo = echo_to_cancel.dequeue();
-				speex_echo_cancellation(echo_state, mic_buf.buf, echo, echo_buf);
-				speex_preprocess_run(preprocess_state, echo_buf);
-				memcpy((uint8_t *)mic_resampler_buf, (uint8_t *)echo_buf, mic_buf.size_bytes);
-				if(SDL_ConvertAudio(&cvt) != 0)
-				{
-					CHIAKI_LOGE(log.GetChiakiLog(), "Failed to resample mic audio: %s", SDL_GetError());
-					return;
-				}
-				chiaki_opus_encoder_frame((int16_t *)mic_resampler_buf, &opus_encoder);
-			}
-			else
-			{
-				speex_preprocess_run(preprocess_state, (int16_t *)mic_buf.buf);
-				memcpy((uint8_t *)mic_resampler_buf, (uint8_t *)mic_buf.buf, mic_buf.size_bytes);
-				if(SDL_ConvertAudio(&cvt) != 0)
-				{
-					CHIAKI_LOGE(log.GetChiakiLog(), "Failed to resample mic audio: %s", SDL_GetError());
-					return;
-				}
-				chiaki_opus_encoder_frame((int16_t *)mic_resampler_buf, &opus_encoder);
-			}
-		}
-		else
-			chiaki_opus_encoder_frame(mic_buf.buf, &opus_encoder);
+			if(!ProcessMicFrame(echo_buf))
+				return;
 #else
 	    chiaki_opus_encoder_frame(mic_buf.buf, &opus_encoder);
 #endif
@@ -1315,17 +1763,13 @@ void StreamSession::ReadMic(const QByteArray &micdata)
 		mic_buf.current_byte = bytes_read % mic_buf.size_bytes;
 		if(mic_buf.current_byte == 0)
 			return;
-		memcpy((uint8_t *)mic_buf.buf, (uint8_t *)micdataread + mic_bytes_left + frames * mic_buf.size_bytes, mic_buf.current_byte);
+		memcpy((uint8_t *)mic_buf.buf, micdata_ptr + mic_bytes_left + frames * mic_buf.size_bytes, mic_buf.current_byte);
 	}
 }
 void StreamSession::InitHaptics()
 {
 	haptics_output = 0;
 	haptics_buffer_size = 480; //10ms * number of ms delay configured
-#if CHIAKI_GUI_ENABLE_STEAMDECK_NATIVE
-	sdeck_haptics_senderr = nullptr;
-	sdeck_haptics_senderl = nullptr;
-#endif
 	haptics_resampler_buf = nullptr;
 #ifdef Q_OS_LINUX
 	// Haptics work most reliably with Pipewire, so try to use that if available
@@ -1343,15 +1787,20 @@ void StreamSession::InitHaptics()
 #endif
 
 	SDL_AudioCVT cvt;
-	SDL_BuildAudioCVT(&cvt, AUDIO_S16SYS, 4, 3000, AUDIO_S16SYS, 4, 48000);
-	cvt.len = 240;  // 10 16bit stereo samples
-	haptics_resampler_buf = (uint8_t*) calloc(cvt.len * cvt.len_mult, sizeof(uint8_t));
+	if(SDL_BuildAudioCVT(&haptics_cvt, AUDIO_S16SYS, 4, 3000, AUDIO_S16SYS, 4, 48000) < 0)
+	{
+		CHIAKI_LOGE(log.GetChiakiLog(), "Failed to build haptics audio converter: %s", SDL_GetError());
+		return;
+	}
+	haptics_cvt.len = 240;  // 10 16bit stereo samples
+	haptics_resampler_buf = (uint8_t*) calloc(haptics_cvt.len * haptics_cvt.len_mult, sizeof(uint8_t));
 	if(!haptics_resampler_buf)
 		CHIAKI_LOGE(log.GetChiakiLog(),"Haptics resampler buf could not be allocated");
 }
 
 void StreamSession::DisconnectHaptics()
 {
+	haptics_retry_generation++;
 	if (this->haptics_output > 0)
 	{
 		SDL_CloseAudioDevice(haptics_output);
@@ -1460,99 +1909,50 @@ void StreamSession::ConnectHaptics()
 #if CHIAKI_GUI_ENABLE_STEAMDECK_NATIVE
 void StreamSession::ConnectSdeckHaptics()
 {
-	if(!enable_steamdeck_haptics)
+	if(!enable_steamdeck_haptics || !sdeck || sdeck_haptics_thread)
 		return;
-	sdeck_last_haptic = chiaki_time_now_monotonic_ms();
-	const int num_channels = 2; // Left and right haptics
-	const uint32_t samples_per_packet = 120 * sizeof(uint8_t) / (2.0 * sizeof(int16_t));
-	sdeck_queue_segment = samples_per_packet * STEAMDECK_HAPTIC_PACKETS_PER_ANALYSIS;
-	if (sdeck_haptic_init(sdeck, sdeck_queue_segment) < 0)
-	{
-		CHIAKI_LOGE(log.GetChiakiLog(), "Steam Deck Haptics Audio could not be connected :(");
-		return;
-	}
-	CHIAKI_LOGI(log.GetChiakiLog(), "Steam Deck Haptics Audio opened with %d channels @ %d Hz with %u samples per audio analysis.", num_channels, STEAMDECK_HAPTIC_SAMPLING_RATE, sdeck_queue_segment);
-	sdeck_hapticl = {};
-	sdeck_hapticl.reserve(20);
-	sdeck_hapticr = {};
-	sdeck_hapticr.reserve(20);
-	sdeck_skipl = false;
-	sdeck_skipr = false;
-	sdeck_haptics_senderl = (int16_t *) calloc(sdeck_queue_segment, sizeof(uint16_t));
-	if(!sdeck_haptics_senderl)
-	{
-		CHIAKI_LOGE(log.GetChiakiLog(), "Steam Deck Haptics senderl buf could not be allocated :(");
-	}
-	sdeck_haptics_senderr = (int16_t *) calloc(sdeck_queue_segment, sizeof(uint16_t));
-	if(!sdeck_haptics_senderr)
-	{
-		CHIAKI_LOGE(log.GetChiakiLog(), "Steam Deck Haptics senderr buf could not be allocated :(");
-	}
+
 	qRegisterMetaType<haptic_packet_t>();
-	connect(this, &StreamSession::SdeckHapticPushed, this, &StreamSession::SdeckQueueHaptics);
-	auto sdeck_haptic_interval = STEAMDECK_HAPTIC_PACKETS_PER_ANALYSIS * 10;
-	auto sdeck_haptic_timer = new QTimer(this);
-	connect(sdeck_haptic_timer, &QTimer::timeout, this, [this]{
-		haptic_packet_t haptic_packetl = {}, haptic_packetr = {};
-		bool changedl = false, changedr = false;
-		for(uint64_t i = 0; i < STEAMDECK_HAPTIC_PACKETS_PER_ANALYSIS; i++)
-		{
-			uint64_t current_tick = sdeck_last_haptic + i * 10; // 10ms packet
-			if(!sdeck_hapticl.isEmpty())
-			{
-				uint64_t next_timestamp = sdeck_hapticl.head().timestamp;
-				if(next_timestamp > (current_tick + 10))
-					memset(sdeck_haptics_senderl + 30 * i, 0, 30);
-				else
-				{
-					haptic_packetl = sdeck_hapticl.dequeue();
-					memcpy(sdeck_haptics_senderl + 30 * i, haptic_packetl.haptic_packet, 30);
-					changedl = true;
-				}
-			}
-			else
-				memset(sdeck_haptics_senderl + 30 * i, 0, 30);
-
-			if(!sdeck_hapticr.isEmpty())
-			{
-				uint64_t next_timestamp = sdeck_hapticr.head().timestamp;
-				if(next_timestamp > (current_tick + 10))
-					memset(sdeck_haptics_senderr + 30 * i, 0, 30);
-				else
-				{
-					haptic_packetr = sdeck_hapticr.dequeue();
-					memcpy(sdeck_haptics_senderr + 30 * i, haptic_packetr.haptic_packet, 30);
-					changedr = true;
-				}
-			}
-			else
-				memset(sdeck_haptics_senderr + 30 * i, 0, 30);
+	sdeck_haptics_thread = new QThread(this);
+	sdeck_haptics_worker = new SdeckHapticsWorker(sdeck, &sdeck_mutex, log.GetChiakiLog());
+	sdeck_haptics_worker->moveToThread(sdeck_haptics_thread);
+	connect(sdeck_haptics_thread, &QThread::started, sdeck_haptics_worker, [this] {
+		if (!sdeck_haptics_worker->Start()) {
+			QMetaObject::invokeMethod(this, [this] {
+				StopSdeckHaptics();
+			}, Qt::QueuedConnection);
 		}
-
-		if(!changedl || sdeck_skipl)
-			sdeck_skipl = false;
-		else
-		{
-			int intervals = play_pcm_haptic(sdeck, TRACKPAD_LEFT, sdeck_haptics_senderl, sdeck_queue_segment, STEAMDECK_HAPTIC_SAMPLING_RATE);
-			if (intervals < 0)
-				CHIAKI_LOGE(log.GetChiakiLog(), "Failed to submit haptics audio to SteamDeck");
-			else if (intervals == 2)
-				sdeck_skipl = true;
-		}
-		if(!changedr || sdeck_skipr)
-			sdeck_skipr = false;
-		else
-		{
-			int intervals = play_pcm_haptic(sdeck, TRACKPAD_RIGHT, sdeck_haptics_senderr, sdeck_queue_segment, STEAMDECK_HAPTIC_SAMPLING_RATE);
-			if (intervals < 0)
-				CHIAKI_LOGE(log.GetChiakiLog(), "Failed to submit haptics audio to SteamDeck");
-			else if (intervals == 2)
-				sdeck_skipr = true;
-		}
-		sdeck_last_haptic = chiaki_time_now_monotonic_ms();
 	});
-	sdeck_haptic_timer->start(sdeck_haptic_interval);
-	return;
+	connect(this,
+	        &StreamSession::SdeckHapticPushed,
+	        sdeck_haptics_worker,
+	        [this](haptic_packet_t packetl, haptic_packet_t packetr) {
+		        if(sdeck_haptics_worker)
+			        sdeck_haptics_worker->EnqueueHaptics(packetl, packetr);
+	        },
+	        Qt::QueuedConnection);
+	sdeck_haptics_thread->start();
+}
+
+void StreamSession::StopSdeckHaptics()
+{
+	if(!sdeck_haptics_thread)
+		return;
+	QThread *thread = sdeck_haptics_thread;
+	SdeckHapticsWorker *worker = sdeck_haptics_worker;
+	if (worker) {
+		QMetaObject::invokeMethod(worker, [worker, thread] {
+			worker->Stop();
+			delete worker;
+			thread->quit();
+		}, Qt::QueuedConnection);
+	} else {
+		thread->quit();
+	}
+	thread->wait();
+	sdeck_haptics_thread = nullptr;
+	sdeck_haptics_worker = nullptr;
+	delete thread;
 }
 #endif
 
@@ -1561,46 +1961,221 @@ void StreamSession::PushAudioFrame(int16_t *og_buf, size_t samples_count)
 	if(!audio_out || !audio_volume)
 		return;
 
-	// 2 Channels per sample
-	int16_t buf[samples_count * 2];
-	SDL_memset(buf, 0, sizeof(buf));
+	QByteArray buf((int)(samples_count * audio_out_sample_size), 0);
 
 	// qDebug() << "Audio queue" << (SDL_GetQueuedAudioSize(audio_out) / audio_out_sample_size / samples_count) * 10 << "ms";
-	// Start draining queue when the latency gets too high
+	// If the SDL queue runs away, drop the stale backlog and resume from the latest frame.
 	if(SDL_GetQueuedAudioSize(audio_out) > 3 * audio_buffer_size)
-		audio_out_drain_queue = true;
-
-	if(audio_out_drain_queue)
 	{
-		// Stop when the queue is smaller than configured buffer size
-		if(SDL_GetQueuedAudioSize(audio_out) >= audio_buffer_size)
-			return;
-		audio_out_drain_queue = false;
+		CHIAKI_LOGW(log.GetChiakiLog(), "Audio queue exceeded latency threshold, clearing queued audio");
+		SDL_ClearQueuedAudio(audio_out);
+		QMutexLocker locker(&audio_out_ring_mutex);
+		audio_out_ring_read_pos = 0;
+		audio_out_ring_write_pos = 0;
+		audio_out_ring_fill = 0;
+		audio_out_overflow_logged = false;
 	}
 	if(audio_volume < SDL_MIX_MAXVOLUME)
-		SDL_MixAudioFormat((uint8_t *)buf, (uint8_t *)og_buf, AUDIO_S16SYS, sizeof(buf), audio_volume);
+		SDL_MixAudioFormat((uint8_t *)buf.data(), (uint8_t *)og_buf, AUDIO_S16SYS, buf.size(), audio_volume);
 	else
-		memcpy(buf, og_buf, sizeof(buf));
+		memcpy(buf.data(), og_buf, (size_t)buf.size());
 #if CHIAKI_GUI_ENABLE_SPEEX
 	// change samples to mono for processing with SPEEX
 	if(echo_resampler_buf && speech_processing_enabled && !muted)
 	{
-		SDL_AudioCVT cvt;
-		SDL_BuildAudioCVT(&cvt, AUDIO_S16SYS, 2, 48000, AUDIO_S16SYS, 1, 48000);
+		if(buf.size() != (int)(mic_buf.size_bytes * 2))
+		{
+			CHIAKI_LOGW(log.GetChiakiLog(),
+				"Skipping echo reference frame with unexpected size %d, expected %u",
+				buf.size(), mic_buf.size_bytes * 2);
+			goto queue_audio;
+		}
+		SDL_AudioCVT cvt = echo_speex_cvt;
 		cvt.len = mic_buf.size_bytes * 2;
 		cvt.buf = echo_resampler_buf;
-		memcpy(echo_resampler_buf, buf, mic_buf.size_bytes * 2);
+		memcpy(echo_resampler_buf, buf.constData(), mic_buf.size_bytes * 2);
 		if(SDL_ConvertAudio(&cvt) != 0)
 		{
 			CHIAKI_LOGE(log.GetChiakiLog(), "Failed to resample echo audio: %s", SDL_GetError());
 			return;
 		}
+		QByteArray echo_frame(reinterpret_cast<const char *>(echo_resampler_buf), cvt.len_cvt);
+		QMutexLocker locker(&echo_to_cancel_mutex);
 		if(echo_to_cancel.size() >= ECHO_QUEUE_MAX)
 			echo_to_cancel.dequeue();
-		echo_to_cancel.enqueue((int16_t *)echo_resampler_buf);
+		echo_to_cancel.enqueue(echo_frame);
 	}
 #endif
-	SDL_QueueAudio(audio_out, buf, samples_count * audio_out_sample_size);
+queue_audio:
+	QueueAudioOutData(buf);
+}
+
+void StreamSession::QueueAudioOutData(const QByteArray &audio_data)
+{
+	{
+		QMutexLocker locker(&audio_out_ring_mutex);
+		size_t capacity = (size_t)audio_out_ring_buf.size();
+		size_t data_size = (size_t)audio_data.size();
+		if(capacity == 0 || data_size == 0)
+			return;
+
+		const char *data = audio_data.constData();
+		if(data_size >= capacity)
+		{
+			data += data_size - capacity;
+			data_size = capacity;
+			audio_out_ring_read_pos = 0;
+			audio_out_ring_write_pos = 0;
+			audio_out_ring_fill = 0;
+		}
+		else if(data_size > capacity - audio_out_ring_fill)
+		{
+			size_t bytes_to_drop = data_size - (capacity - audio_out_ring_fill);
+			audio_out_ring_read_pos = (audio_out_ring_read_pos + bytes_to_drop) % capacity;
+			audio_out_ring_fill -= bytes_to_drop;
+			if(!audio_out_overflow_logged)
+			{
+				CHIAKI_LOGW(log.GetChiakiLog(), "Audio output ring overflow, dropping stale queued audio");
+				audio_out_overflow_logged = true;
+			}
+		}
+
+		size_t first_copy = qMin(data_size, capacity - audio_out_ring_write_pos);
+		memcpy(audio_out_ring_buf.data() + audio_out_ring_write_pos, data, first_copy);
+		if(data_size > first_copy)
+			memcpy(audio_out_ring_buf.data(), data + first_copy, data_size - first_copy);
+		audio_out_ring_write_pos = (audio_out_ring_write_pos + data_size) % capacity;
+		audio_out_ring_fill += data_size;
+	}
+
+	{
+		QMutexLocker lock(&audio_out_drain_mutex);
+		audio_out_drain_requested = true;
+	}
+	audio_out_drain_wait.wakeOne();
+}
+
+void StreamSession::DrainAudioOutRingBuffer()
+{
+	const size_t target_queue_size = audio_buffer_size * 2;
+
+	while(audio_out)
+	{
+		if(SDL_GetQueuedAudioSize(audio_out) > 3 * audio_buffer_size)
+		{
+			CHIAKI_LOGW(log.GetChiakiLog(), "Audio queue exceeded latency threshold, clearing queued audio");
+			SDL_ClearQueuedAudio(audio_out);
+			QMutexLocker locker(&audio_out_ring_mutex);
+			audio_out_ring_read_pos = 0;
+			audio_out_ring_write_pos = 0;
+			audio_out_ring_fill = 0;
+			audio_out_overflow_logged = false;
+		}
+
+		if(SDL_GetQueuedAudioSize(audio_out) >= target_queue_size)
+			break;
+
+		QByteArray audio_chunk;
+		{
+			QMutexLocker locker(&audio_out_ring_mutex);
+			if(audio_out_ring_fill == 0)
+			{
+				audio_out_overflow_logged = false;
+				return;
+			}
+
+			size_t capacity = (size_t)audio_out_ring_buf.size();
+			size_t remaining_target = target_queue_size - SDL_GetQueuedAudioSize(audio_out);
+			size_t chunk_size = qMin(audio_out_ring_fill, qMin(remaining_target, capacity - audio_out_ring_read_pos));
+			audio_chunk = QByteArray(audio_out_ring_buf.constData() + audio_out_ring_read_pos, (int)chunk_size);
+			audio_out_ring_read_pos = (audio_out_ring_read_pos + chunk_size) % capacity;
+			audio_out_ring_fill -= chunk_size;
+		}
+
+		if(SDL_QueueAudio(audio_out, audio_chunk.constData(), (Uint32)audio_chunk.size()) < 0)
+		{
+			CHIAKI_LOGE(log.GetChiakiLog(), "Failed to queue audio frame: %s", SDL_GetError());
+			SDL_ClearQueuedAudio(audio_out);
+			break;
+		}
+	}
+}
+
+void StreamSession::StartAudioOutDrainThread()
+{
+	QMutexLocker lock(&audio_out_drain_mutex);
+	if(audio_out_drain_thread_running)
+		return;
+	audio_out_drain_thread_running = true;
+	audio_out_drain_requested = false;
+	audio_out_drain_thread = QThread::create([this]() { AudioOutDrainThreadMain(); });
+	audio_out_drain_thread->start();
+}
+
+void StreamSession::StopAudioOutDrainThread()
+{
+	QThread *thread = nullptr;
+	{
+		QMutexLocker lock(&audio_out_drain_mutex);
+		if(!audio_out_drain_thread_running)
+			return;
+		audio_out_drain_thread_running = false;
+		audio_out_drain_requested = true;
+		thread = audio_out_drain_thread;
+		audio_out_drain_thread = nullptr;
+	}
+	audio_out_drain_wait.wakeOne();
+	if(thread)
+	{
+		thread->wait();
+		delete thread;
+	}
+}
+
+void StreamSession::AudioOutDrainThreadMain()
+{
+	audio_out_drain_mutex.lock();
+	while(audio_out_drain_thread_running)
+	{
+		while(audio_out_drain_thread_running && !audio_out_drain_requested)
+			audio_out_drain_wait.wait(&audio_out_drain_mutex);
+		if(!audio_out_drain_thread_running)
+			break;
+
+		audio_out_drain_requested = false;
+		audio_out_drain_mutex.unlock();
+
+		while(true)
+		{
+			DrainAudioOutRingBuffer();
+
+			bool has_pending_audio = false;
+			{
+				QMutexLocker locker(&audio_out_ring_mutex);
+				has_pending_audio = audio_out && audio_out_ring_fill > 0;
+			}
+			if(!has_pending_audio)
+				break;
+
+			audio_out_drain_mutex.lock();
+			if(!audio_out_drain_thread_running)
+			{
+				audio_out_drain_mutex.unlock();
+				return;
+			}
+			audio_out_drain_wait.wait(&audio_out_drain_mutex, 4);
+			if(!audio_out_drain_thread_running)
+			{
+				audio_out_drain_mutex.unlock();
+				return;
+			}
+			audio_out_drain_requested = false;
+			audio_out_drain_mutex.unlock();
+		}
+
+		audio_out_drain_mutex.lock();
+	}
+	audio_out_drain_mutex.unlock();
 }
 
 #ifdef Q_OS_MACOS
@@ -1624,6 +2199,18 @@ void StreamSession::SetMicAuthorization(Authorization authorization)
 
 void StreamSession::PushHapticsFrame(uint8_t *buf, size_t buf_size)
 {
+	if(buf_size == 0)
+	{
+		CHIAKI_LOGW(log.GetChiakiLog(), "Received empty haptics frame");
+		return;
+	}
+
+	if((buf_size % (2 * sizeof(int16_t))) != 0)
+	{
+		CHIAKI_LOGE(log.GetChiakiLog(), "Haptics audio has invalid size: %zu", buf_size);
+		return;
+	}
+
 #if CHIAKI_GUI_ENABLE_STEAMDECK_NATIVE
 	if(sdeck && haptics_handheld > 0 && enable_steamdeck_haptics)
 	{
@@ -1738,9 +2325,12 @@ void StreamSession::PushHapticsFrame(uint8_t *buf, size_t buf_size)
 		return;
 	if(ps5_rumble_intensity < 0)
 		return;
-	SDL_AudioCVT cvt;
-	// Haptics samples are coming in at 3KHZ, but the DualSense expects 48KHZ
-	SDL_BuildAudioCVT(&cvt, AUDIO_S16SYS, 4, 3000, AUDIO_S16SYS, 4, 48000);
+	if(!haptics_resampler_buf)
+	{
+		CHIAKI_LOGE(log.GetChiakiLog(), "Haptics output is active without a resampler buffer");
+		return;
+	}
+	SDL_AudioCVT cvt = haptics_cvt;
 	cvt.len = buf_size * 2;
 	cvt.buf = haptics_resampler_buf;
 	// Remix to 4 channels
@@ -1777,20 +2367,18 @@ void StreamSession::PushHapticsFrame(uint8_t *buf, size_t buf_size)
 		return;
 	}
 
+	// Keep at most 60 ms queued (haptics_buffer_size is 10 ms of 4-channel S16) so haptics
+	// don't fall behind the game after a network stall
+	const Uint32 haptics_most_queued = static_cast<Uint32>(haptics_buffer_size * 4 * sizeof(int16_t) * 6);
+	if (SDL_GetQueuedAudioSize(haptics_output) > haptics_most_queued)
+		SDL_ClearQueuedAudio(haptics_output);
+
 	if (SDL_QueueAudio(haptics_output, cvt.buf, cvt.len_cvt) < 0)
 	{
 		CHIAKI_LOGE(log.GetChiakiLog(), "Failed to submit haptics audio to device: %s", SDL_GetError());
 		return;
 	}
 }
-
-#if CHIAKI_GUI_ENABLE_STEAMDECK_NATIVE
-void StreamSession::SdeckQueueHaptics(haptic_packet_t packetl, haptic_packet_t packetr)
-{
-	sdeck_hapticl.enqueue(packetl);
-	sdeck_hapticr.enqueue(packetr);
-}
-#endif
 
 void StreamSession::Event(ChiakiEvent *event)
 {
@@ -1863,6 +2451,19 @@ void StreamSession::Event(ChiakiEvent *event)
 				for(auto controller : controllers)
 					controller->ChangePlayerIndex(player_index);
 			});
+			break;
+		}
+		case CHIAKI_EVENT_VIDEO_FEC_FAILURE: {
+			if(event->video_fec_failure.idr_request_sent)
+			{
+				CHIAKI_LOGW(log.GetChiakiLog(), "Video FEC failure, waiting for requested IDR");
+			}
+			else
+			{
+				CHIAKI_LOGW(log.GetChiakiLog(), "Video FEC failure, retrying IDR request after send failure");
+				RequestIDR();
+			}
+			emit FecFailure();
 			break;
 		}
 		case CHIAKI_EVENT_MOTION_RESET: {
@@ -2132,6 +2733,15 @@ ChiakiErrorCode StreamSession::InitiatePsnConnection(QString psn_token)
 		CHIAKI_LOGE(log, "!! Failed to initialize session");
 		return CHIAKI_ERR_MEMORY;
 	}
+	chiaki_holepunch_session_force_port_guessing(
+			holepunch_session,
+			port_guessing_enabled);
+	chiaki_holepunch_session_set_port_guessing_ports(
+				holepunch_session,
+				port_guess_count);
+	chiaki_holepunch_session_set_port_guessing_socks(
+			holepunch_session,
+			port_guess_socket_count);
 	return CHIAKI_ERR_SUCCESS;
 }
 
@@ -2205,6 +2815,19 @@ void StreamSession::TriggerFfmpegFrameAvailable()
 	}
 }
 
+bool StreamSession::RequestIDR()
+{
+	ChiakiErrorCode err = chiaki_session_request_idr(&session);
+	if(err == CHIAKI_ERR_SUCCESS)
+	{
+		if(session.stream_connection.video_receiver)
+			chiaki_video_receiver_set_waiting_for_idr(session.stream_connection.video_receiver, true);
+		return true;
+	}
+	CHIAKI_LOGW(log.GetChiakiLog(), "StreamSession failed to request IDR frame: %s", chiaki_error_string(err));
+	return false;
+}
+
 class StreamSessionPrivate
 {
 	public:
@@ -2215,7 +2838,7 @@ class StreamSessionPrivate
 
 		static void InitMic(StreamSession *session, uint32_t channels, uint32_t rate)
 		{
-			QMetaObject::invokeMethod(session, "InitMic", Qt::ConnectionType::QueuedConnection, Q_ARG(unsigned int, channels), Q_ARG(unsigned int, rate));
+			QMetaObject::invokeMethod(session, "InitMic", Qt::ConnectionType::BlockingQueuedConnection, Q_ARG(unsigned int, channels), Q_ARG(unsigned int, rate));
 		}
 
 		static void PushAudioFrame(StreamSession *session, int16_t *buf, size_t samples_count)	{ session->PushAudioFrame(buf, samples_count); }

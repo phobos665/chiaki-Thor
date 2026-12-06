@@ -51,6 +51,11 @@ DialogView {
             }
 
             TabButton {
+                text: qsTr("Deinterlace")
+                focusPolicy: Qt.NoFocus
+            }
+
+            TabButton {
                 text: qsTr("Debanding")
                 focusPolicy: Qt.NoFocus
             }
@@ -188,14 +193,14 @@ DialogView {
                     C.ComboBox {
                         Layout.preferredWidth: 400
                         firstInFocusChain: true
-                        model: [qsTr("Custom"), qsTr("Nearest"), qsTr("Bilinear"), qsTr("Oversample"), qsTr("Bicubic"), qsTr("Gaussian"), qsTr("Catmull Rom"), qsTr("Lanczos"), qsTr("EwaLanczos"), qsTr("EwaLanczosSharp"), qsTr("EwaLanczosSharpest")]
+                        model: [qsTr("Custom"), qsTr("Nearest"), qsTr("Bilinear"), qsTr("Oversample"), qsTr("Bicubic"), qsTr("Gaussian"), qsTr("Catmull Rom"), qsTr("Lanczos"), qsTr("EwaLanczos"), qsTr("EwaLanczosSharp"), qsTr("EwaLanczosSharpest"), qsTr("FSR"), qsTr("FSRCNNX x2 8-0-4-1"), qsTr("FSRCNNX x2 16-0-4-1")]
                         currentIndex: Chiaki.settings.placeboUpscaler
                         onActivated: index => Chiaki.settings.placeboUpscaler = index
                     }
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("(EwaLanczosSharp)")
+                        text: qsTr("(EwaLanczos)")
                     }
 
                     Label {
@@ -254,23 +259,6 @@ DialogView {
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("Frame Mixer:")
-                    }
-
-                    C.ComboBox {
-                        Layout.preferredWidth: 400
-                        model: [qsTr("None"), qsTr("Oversample"), qsTr("Hermite"), qsTr("Linear"), qsTr("Cubic")]
-                        currentIndex: Chiaki.settings.placeboFrameMixer
-                        onActivated: index => Chiaki.settings.placeboFrameMixer = index
-                    }
-
-                    Label {
-                        Layout.alignment: Qt.AlignRight
-                        text: qsTr("(Oversample)")
-                    }
-
-                    Label {
-                        Layout.alignment: Qt.AlignRight
                         text: qsTr("Anti-ringing Strength:")
                     }
 
@@ -295,6 +283,97 @@ DialogView {
                     Label {
                         Layout.alignment: Qt.AlignRight
                         text: qsTr("(0.00)")
+                    }
+                }
+            }
+
+            Item {
+                // Deinterlace
+                GridLayout {
+                    anchors {
+                        top: parent.top
+                        horizontalCenter: parent.horizontalCenter
+                        topMargin: 20
+                    }
+                    columns: 3
+                    rowSpacing: 10
+                    columnSpacing: 20
+
+                    Label {
+                        Layout.alignment: Qt.AlignRight
+                        text: qsTr("Enable Deinterlace:")
+                    }
+
+                    C.CheckBox {
+                        checked: Chiaki.settings.placeboDeinterlaceEnabled
+                        onToggled: Chiaki.settings.placeboDeinterlaceEnabled = checked
+                    }
+
+                    Label {
+                        Layout.alignment: Qt.AlignRight
+                        text: qsTr("(no)")
+                    }
+
+                    Label {
+                        Layout.alignment: Qt.AlignRight
+                        text: qsTr("Preset:")
+                        visible: Chiaki.settings.placeboDeinterlaceEnabled
+                    }
+
+                    C.ComboBox {
+                        Layout.preferredWidth: 400
+                        model: [qsTr("Default")]
+                        currentIndex: Chiaki.settings.placeboDeinterlacePreset
+                        enabled: Chiaki.settings.placeboDeinterlaceEnabled
+                        visible: Chiaki.settings.placeboDeinterlaceEnabled
+                        onActivated: index => Chiaki.settings.placeboDeinterlacePreset = index
+                    }
+
+                    Label {
+                        Layout.alignment: Qt.AlignRight
+                        text: qsTr("(Default)")
+                        visible: Chiaki.settings.placeboDeinterlaceEnabled
+                    }
+
+                    Label {
+                        Layout.alignment: Qt.AlignRight
+                        text: qsTr("Algorithm:")
+                        visible: Chiaki.settings.placeboDeinterlaceEnabled
+                    }
+
+                    C.ComboBox {
+                        Layout.preferredWidth: 400
+                        model: [qsTr("Weave"), qsTr("Bob"), qsTr("Yadif"), qsTr("Bwdif")]
+                        currentIndex: Chiaki.settings.placeboDeinterlaceAlgorithm
+                        enabled: Chiaki.settings.placeboDeinterlaceEnabled
+                        visible: Chiaki.settings.placeboDeinterlaceEnabled
+                        onActivated: index => Chiaki.settings.placeboDeinterlaceAlgorithm = index
+                    }
+
+                    Label {
+                        Layout.alignment: Qt.AlignRight
+                        text: qsTr("(Yadif)")
+                        visible: Chiaki.settings.placeboDeinterlaceEnabled
+                    }
+
+                    Label {
+                        Layout.alignment: Qt.AlignRight
+                        text: qsTr("Skip spatial check:")
+                        visible: Chiaki.settings.placeboDeinterlaceEnabled
+                    }
+
+                    C.CheckBox {
+                        checked: Chiaki.settings.placeboDeinterlaceSkipSpatial
+                        enabled: Chiaki.settings.placeboDeinterlaceEnabled
+                        visible: Chiaki.settings.placeboDeinterlaceEnabled
+                        onToggled: Chiaki.settings.placeboDeinterlaceSkipSpatial = checked
+                        Material.roundedScale: Material.SmallScale
+                    }
+
+                    Label {
+                        Layout.alignment: Qt.AlignRight
+                        text: qsTr("(no)")
+                        visible: Chiaki.settings.placeboDeinterlaceEnabled
                     }
                 }
             }

@@ -13,6 +13,40 @@
 #include <switch.h>
 #endif
 
+#if defined(__ANDROID__)
+struct chiaki_timedjoin_ctx
+{
+	pthread_t target;
+	void *retval;
+	pthread_mutex_t mutex;
+	pthread_cond_t cond;
+	bool done;
+	bool timed_out;
+};
+
+static void *chiaki_timedjoin_helper(void *arg)
+{
+	struct chiaki_timedjoin_ctx *ctx = (struct chiaki_timedjoin_ctx *)arg;
+	void *retval = NULL;
+	pthread_join(ctx->target, &retval);
+
+	pthread_mutex_lock(&ctx->mutex);
+	ctx->retval = retval;
+	ctx->done = true;
+	pthread_cond_signal(&ctx->cond);
+	bool timed_out = ctx->timed_out;
+	pthread_mutex_unlock(&ctx->mutex);
+
+	if(timed_out)
+	{
+		pthread_mutex_destroy(&ctx->mutex);
+		pthread_cond_destroy(&ctx->cond);
+		free(ctx);
+	}
+	return NULL;
+}
+#endif
+
 #if _WIN32
 static DWORD WINAPI win32_thread_func(LPVOID param)
 {
@@ -95,6 +129,21 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_thread_set_name(ChiakiThread *thread, const
 #endif
 #endif
 	return CHIAKI_ERR_SUCCESS;
+}
+
+static ChiakiThreadAffinityFunc g_affinity_cb = NULL;
+static void *g_affinity_cb_user = NULL;
+
+CHIAKI_EXPORT void chiaki_thread_set_affinity(ChiakiThreadName name)
+{
+	if(g_affinity_cb)
+		g_affinity_cb(name, g_affinity_cb_user);
+}
+
+CHIAKI_EXPORT void chiaki_thread_set_affinity_cb(ChiakiThreadAffinityFunc func, void *user)
+{
+	g_affinity_cb = func;
+	g_affinity_cb_user = user;
 }
 
 CHIAKI_EXPORT ChiakiErrorCode chiaki_mutex_init(ChiakiMutex *mutex, bool rec)
@@ -251,7 +300,7 @@ static void set_timeout(struct timespec *timeout, uint64_t ms_from_now)
 }
 #endif
 
-#if !__APPLE__ && !__SWITCH__ && !defined(__ANDROID__)
+#if !__APPLE__ && !__SWITCH__
 CHIAKI_EXPORT ChiakiErrorCode chiaki_thread_timedjoin(ChiakiThread *thread, void **retval, uint64_t timeout_ms)
 {
 #if _WIN32
@@ -260,6 +309,57 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_thread_timedjoin(ChiakiThread *thread, void
 		return CHIAKI_ERR_THREAD;
 	if(retval)
 		*retval = thread->ret;
+#elif defined(__ANDROID__)
+	// Android Bionic lacks pthread_clockjoin_np/pthread_timedjoin_np.
+	// Use a helper thread + condvar to implement timed join portably.
+	struct chiaki_timedjoin_ctx *ctx = calloc(1, sizeof(*ctx));
+	if(!ctx)
+		return CHIAKI_ERR_MEMORY;
+
+	ctx->target = thread->thread;
+	ctx->done = false;
+	ctx->timed_out = false;
+	pthread_mutex_init(&ctx->mutex, NULL);
+
+	pthread_condattr_t cattr;
+	pthread_condattr_init(&cattr);
+	pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
+	pthread_cond_init(&ctx->cond, &cattr);
+	pthread_condattr_destroy(&cattr);
+
+	pthread_t helper;
+	if(pthread_create(&helper, NULL, chiaki_timedjoin_helper, ctx) != 0)
+	{
+		pthread_mutex_destroy(&ctx->mutex);
+		pthread_cond_destroy(&ctx->cond);
+		free(ctx);
+		return CHIAKI_ERR_THREAD;
+	}
+	pthread_detach(helper);
+
+	struct timespec timeout;
+	set_timeout(&timeout, timeout_ms);
+
+	pthread_mutex_lock(&ctx->mutex);
+	int r = 0;
+	while(!ctx->done && r != ETIMEDOUT)
+		r = pthread_cond_timedwait(&ctx->cond, &ctx->mutex, &timeout);
+
+	if(ctx->done)
+	{
+		if(retval)
+			*retval = ctx->retval;
+		pthread_mutex_unlock(&ctx->mutex);
+		pthread_mutex_destroy(&ctx->mutex);
+		pthread_cond_destroy(&ctx->cond);
+		free(ctx);
+	}
+	else
+	{
+		ctx->timed_out = true;
+		pthread_mutex_unlock(&ctx->mutex);
+		return CHIAKI_ERR_TIMEOUT;
+	}
 #else
 	struct timespec timeout;
 	set_timeout(&timeout, timeout_ms);

@@ -7,11 +7,14 @@
 #include "qmlsettings.h"
 
 #include <QObject>
+#include <QMutex>
 #include <QThread>
 #include <QJSValue>
+#include <QSet>
 #include <QUrl>
 #include <QFutureWatcher>
 #include <QFuture>
+#include <QAtomicInteger>
 #ifdef CHIAKI_HAVE_WEBENGINE
 #include <QQuickWebEngineProfile>
 #include <QWebEngineUrlRequestInterceptor>
@@ -155,6 +158,7 @@ public:
     void createSession(const StreamSessionConnectInfo &connect_info);
 
     void psnSessionStart();
+    void startSession(bool emit_session_changed = true);
 
     void checkPsnConnection(const ChiakiErrorCode &err);
 
@@ -167,11 +171,15 @@ public:
     void setIsAppActive();
 
     void profileChanged();
+    bool prepareFrameForPresentation(ChiakiFfmpegFrame &frame, bool use_opengl_renderer);
+    void prepareStartupPresentation(bool present_warmup);
+    void applyStartupWindowSizing();
 
     void goToSleep();
 
     bool zeroCopy()        { return !disable_zero_copy; };
     void disableZeroCopy() { disable_zero_copy = true; };
+    void enableZeroCopy()  { disable_zero_copy = false; };
 
     Q_INVOKABLE void deleteHost(int index);
     Q_INVOKABLE void wakeUpHost(int index, QString nickname = QString());
@@ -193,6 +201,7 @@ public:
     Q_INVOKABLE void initPsnAuth(const QUrl &url, const QJSValue &callback);
     Q_INVOKABLE void psnCancel(bool stop_thread);
     Q_INVOKABLE void refreshPsnToken();
+    Q_INVOKABLE void beginControllerMapping(bool reset_mapping);
     Q_INVOKABLE void creatingControllerMapping(bool creating_controller_mapping);
     Q_INVOKABLE void updateButton(int chiaki_button, QString physical_button, int new_index);
     Q_INVOKABLE void controllerMappingSelectButton();
@@ -272,6 +281,7 @@ private:
     uint32_t getStreamShortcut() const;
     void updateStreamShortcut();
     QString getExecutable();
+    void teardownSession();
 
     Settings *settings = {};
     QmlSettings *settings_qml = {};
@@ -281,6 +291,7 @@ private:
     QTimer *psn_reconnect_timer = {};
     QTimer *psn_auto_connect_timer = {};
     QTimer *wakeup_start_timer = {};
+    QTimer *wakeup_resend_timer = {};
     int psn_reconnect_tries = 0;
     QThread psn_connection_thread;
     PsnConnectState psn_connect_state;
@@ -301,6 +312,10 @@ private:
     QFutureWatcher<void> psn_hosts_watcher;
     QFuture<void> psn_hosts_future;
     bool disable_zero_copy = false;
+    QMutex hw_transfer_state_mutex;
+    QSet<int> logged_hw_transfer_formats;
+    QSet<int> logged_hw_transfer_failures;
+    QAtomicInteger<int> pending_recovered_frame = 0;
     Controller *controller_mapping_controller = {};
     QMap<QString, QStringList> controller_guids_to_update = {};
     int controller_mapping_id = -1;
@@ -311,6 +326,7 @@ private:
     QMap<QString, QStringList> controller_mapping_applied_controller_mappings = {};
     QMap<QString, QString> controller_mapping_physical_button_mappings = {};
     QMap<QString, QString> controller_mapping_original_controller_mappings = {};
+    bool controller_mapping_reset_requested = false;
     bool controller_mapping_in_progress = false;
     bool enable_analog_stick_mapping = false;
     bool resume_session = false;

@@ -38,6 +38,7 @@
 #include <netdb.h>
 #include <arpa/inet.h>
 #include <net/if.h>
+#include <poll.h>
 #else
 #include <unistd.h>
 #include <netinet/in.h>
@@ -50,12 +51,17 @@
 #endif
 
 #include <curl/curl.h>
-#include <json_object.h>
-#include <json_tokener.h>
-#include <json_pointer.h>
-#include <miniupnpc.h>
-#include <upnpcommands.h>
-#include <upnperrors.h>
+
+#include "../aia.h"
+#if !defined(__SWITCH__) && !defined(__ANDROID__)
+#include <event2/event.h>
+#endif
+#include <json-c/json_object.h>
+#include <json-c/json_tokener.h>
+#include <json-c/json_pointer.h>
+#include <miniupnpc/miniupnpc.h>
+#include <miniupnpc/upnpcommands.h>
+#include <miniupnpc/upnperrors.h>
 
 #include <chiaki/remote/holepunch.h>
 #include <chiaki/stoppipe.h>
@@ -225,7 +231,8 @@ typedef enum session_state_t
     SESSION_STATE_DATA_CONSOLE_ACCEPTED = 1 << 15,
     SESSION_STATE_DATA_CLIENT_ACCEPTED = 1 << 16,
     SESSION_STATE_DATA_ESTABLISHED = 1 << 17,
-    SESSION_STATE_DELETED = 1 << 18
+    SESSION_STATE_DELETED = 1 << 18,
+    SESSION_STATE_WS_FAILED = 1 << 19
 } SessionState;
 
 typedef struct upnp_gateway_info_t
@@ -321,12 +328,17 @@ typedef struct session_t
     uint16_t local_port_data;
     int32_t stun_allocation_increment;
     bool stun_random_allocation;
+    bool force_port_guessing;
+    int port_guessing_count;
+    int port_guessing_socks;
     StunServer stun_server_list[10];
     StunServer stun_server_list_ipv6[10];
     size_t num_stun_servers;
     size_t num_stun_servers_ipv6;
     UPNPGatewayInfo gw;
     UPNPGatewayStatus gw_status;
+    ChiakiThread upnp_thread;
+    bool upnp_thread_running;
 
     uint8_t data1[16];
     uint8_t data2[16];
@@ -338,7 +350,9 @@ typedef struct session_t
     CURLSH* curl_share;
 
     char* ws_fqdn;
+    char* ws_fqdn_override;
     ChiakiThread ws_thread;
+    bool ws_thread_created;
     NotificationQueue* ws_notification_queue;
     bool ws_thread_should_stop;
     bool ws_open;
@@ -375,6 +389,18 @@ static ChiakiErrorCode hex_to_bytes(const char* hex_str, uint8_t* bytes, size_t 
 static void bytes_to_hex(const uint8_t* bytes, size_t len, char* hex_str, size_t max_len);
 static void random_uuidv4(char* out);
 static void *websocket_thread_func(void *user);
+
+static void stop_websocket_thread(Session *session)
+{
+    if(!session->ws_thread_created)
+        return;
+    chiaki_mutex_lock(&session->stop_mutex);
+    session->ws_thread_should_stop = true;
+    chiaki_mutex_unlock(&session->stop_mutex);
+    chiaki_stop_pipe_stop(&session->select_pipe);
+    chiaki_thread_join(&session->ws_thread, NULL);
+    session->ws_thread_created = false;
+}
 static NotificationType parse_notification_type(ChiakiLog *log, json_object* json);
 static ChiakiErrorCode send_offer(Session *session);
 static ChiakiErrorCode send_accept(Session *session, int req_id, Candidate *selected_candidate);
@@ -392,7 +418,7 @@ static bool get_client_addr_remote_stun(Session *session, char *address, uint16_
 static ChiakiErrorCode get_stun_servers(Session *session);
 // static bool get_mac_addr(ChiakiLog *log, uint8_t *mac_addr);
 static void log_session_state(Session *session);
-static ChiakiErrorCode decode_customdata1(const char *customdata1, uint8_t *out, size_t out_len);
+static ChiakiErrorCode decode_customdata1(ChiakiLog *log, const char *customdata1, uint8_t *out, size_t out_len);
 static ChiakiErrorCode check_candidates(
     Session *session, Candidate *local_candidates, Candidate *candidates_received, size_t num_candidates, chiaki_socket_t *out,
     Candidate *out_candidate);
@@ -687,6 +713,20 @@ CHIAKI_EXPORT chiaki_socket_t *chiaki_get_holepunch_sock(ChiakiHolepunchSession 
 
 }
 
+CHIAKI_EXPORT bool chiaki_holepunch_session_get_stun_allocation(
+    ChiakiHolepunchSession session, int32_t *allocation_increment, bool *random_allocation)
+{
+    if (!session)
+        return false;
+
+    if (allocation_increment)
+        *allocation_increment = session->stun_allocation_increment;
+    if (random_allocation)
+        *random_allocation = session->stun_random_allocation;
+
+    return true;
+}
+
 CHIAKI_EXPORT ChiakiErrorCode chiaki_holepunch_generate_client_device_uid(
     char *out, size_t *out_size)
 {
@@ -719,6 +759,7 @@ CHIAKI_EXPORT Session* chiaki_holepunch_session_init(
     session->log = log;
 
     session->ws_fqdn = NULL;
+    session->ws_fqdn_override = NULL;
     session->ws_notification_queue = createNq();
     if(!session->ws_notification_queue)
     {
@@ -728,6 +769,7 @@ CHIAKI_EXPORT Session* chiaki_holepunch_session_init(
     session->local_candidates = NULL;
     session->our_offer_msg = NULL;
     session->ws_open = false;
+    session->ws_thread_created = false;
     session->online_id = NULL;
     memset(&session->session_id, 0, sizeof(session->session_id));
     memset(&session->console_uid, 0, sizeof(session->console_uid));
@@ -743,10 +785,14 @@ CHIAKI_EXPORT Session* chiaki_holepunch_session_init(
     session->local_port_data = 0;
     session->stun_random_allocation = false;
     session->stun_allocation_increment = -1;
+    session->force_port_guessing = false;
+    session->port_guessing_count = RANDOM_ALLOCATION_GUESSES_NUMBER;
+    session->port_guessing_socks = RANDOM_ALLOCATION_SOCKS_NUMBER;
     session->num_stun_servers = 0;
     session->num_stun_servers_ipv6 = 0;
     session->gw.data = NULL;
     session->gw_status = GATEWAY_STATUS_UNKNOWN;
+    session->upnp_thread_running = false;
 
     ChiakiErrorCode err;
     err = chiaki_mutex_init(&session->notif_mutex, false);
@@ -786,6 +832,30 @@ CHIAKI_EXPORT Session* chiaki_holepunch_session_init(
     return session;
 }
 
+#define UPNP_DISCOVER_TIMEOUT_MS 7000
+
+static void *upnp_discover_thread_func(void *arg)
+{
+    Session *session = (Session *)arg;
+    ChiakiErrorCode err = upnp_get_gateway_info(session->log, &session->gw);
+
+    chiaki_mutex_lock(&session->state_mutex);
+    if (err == CHIAKI_ERR_SUCCESS)
+        session->gw_status = GATEWAY_STATUS_FOUND;
+    else
+    {
+        session->gw_status = GATEWAY_STATUS_NOT_FOUND;
+        free(session->gw.data);
+        session->gw.data = NULL;
+        free(session->gw.urls);
+        session->gw.urls = NULL;
+    }
+    session->upnp_thread_running = false;
+    chiaki_cond_signal(&session->state_cond);
+    chiaki_mutex_unlock(&session->state_mutex);
+    return NULL;
+}
+
 CHIAKI_EXPORT ChiakiErrorCode chiaki_holepunch_upnp_discover(Session *session)
 {
     session->gw.data = calloc(1, sizeof(struct IGDdatas));
@@ -799,25 +869,66 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_holepunch_upnp_discover(Session *session)
         free(session->gw.data);
         return CHIAKI_ERR_MEMORY;
     }
-    ChiakiErrorCode err = upnp_get_gateway_info(session->log, &session->gw);
-    if (err == CHIAKI_ERR_SUCCESS)
-        session->gw_status = GATEWAY_STATUS_FOUND;
-    else
+
+    session->upnp_thread_running = true;
+    ChiakiErrorCode err = chiaki_thread_create(&session->upnp_thread, upnp_discover_thread_func, session);
+    if(err != CHIAKI_ERR_SUCCESS)
     {
-        session->gw_status = GATEWAY_STATUS_NOT_FOUND;
-        free(session->gw.data);
-        session->gw.data = NULL;
-        free(session->gw.urls);
-        session->gw.urls = NULL;
+        CHIAKI_LOGE(session->log, "Failed to create UPnP discovery thread, falling back to synchronous");
+        session->upnp_thread_running = false;
+        err = upnp_get_gateway_info(session->log, &session->gw);
+        if (err == CHIAKI_ERR_SUCCESS)
+            session->gw_status = GATEWAY_STATUS_FOUND;
+        else
+        {
+            session->gw_status = GATEWAY_STATUS_NOT_FOUND;
+            free(session->gw.data);
+            session->gw.data = NULL;
+            free(session->gw.urls);
+            session->gw.urls = NULL;
+        }
+        return CHIAKI_ERR_SUCCESS;
     }
+
+    chiaki_mutex_lock(&session->state_mutex);
+    while(session->upnp_thread_running)
+    {
+        err = chiaki_cond_timedwait(&session->state_cond, &session->state_mutex, UPNP_DISCOVER_TIMEOUT_MS);
+        if(err == CHIAKI_ERR_TIMEOUT)
+            break;
+    }
+
+    if(session->upnp_thread_running)
+    {
+        chiaki_mutex_unlock(&session->state_mutex);
+        CHIAKI_LOGW(session->log, "UPnP discovery timed out after %d ms, skipping", UPNP_DISCOVER_TIMEOUT_MS);
+        session->gw_status = GATEWAY_STATUS_NOT_FOUND;
+        return CHIAKI_ERR_SUCCESS;
+    }
+    chiaki_mutex_unlock(&session->state_mutex);
+
+    chiaki_thread_join(&session->upnp_thread, NULL);
     return CHIAKI_ERR_SUCCESS;
 }
 
 CHIAKI_EXPORT ChiakiErrorCode chiaki_holepunch_session_create(Session* session)
 {
-    ChiakiErrorCode err = get_websocket_fqdn(session, &session->ws_fqdn);
-    if (err != CHIAKI_ERR_SUCCESS)
-        return err;
+    ChiakiErrorCode err = CHIAKI_ERR_SUCCESS;
+    if(session->ws_fqdn_override)
+    {
+        if(session->ws_fqdn)
+            free(session->ws_fqdn);
+        session->ws_fqdn = strdup(session->ws_fqdn_override);
+        if(!session->ws_fqdn)
+            return CHIAKI_ERR_MEMORY;
+        CHIAKI_LOGW(session->log, "chiaki_holepunch_session_create: using overridden websocket FQDN %s", session->ws_fqdn);
+    }
+    else
+    {
+        err = get_websocket_fqdn(session, &session->ws_fqdn);
+        if (err != CHIAKI_ERR_SUCCESS)
+            return err;
+    }
     chiaki_mutex_lock(&session->stop_mutex);
     if(session->main_should_stop)
     {
@@ -832,17 +943,40 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_holepunch_session_create(Session* session)
     err = chiaki_thread_create(&session->ws_thread, websocket_thread_func, session);
     if (err != CHIAKI_ERR_SUCCESS)
         return err;
+    session->ws_thread_created = true;
     chiaki_thread_set_name(&session->ws_thread, "Chiaki Holepunch WS");
     CHIAKI_LOGV(session->log, "chiaki_holepunch_session_create: Created websocket thread");
 
     chiaki_mutex_lock(&session->state_mutex);
-    while (!(session->state & SESSION_STATE_WS_OPEN))
+    bool ws_wait_timed_out = false;
+    while (!(session->state & (SESSION_STATE_WS_OPEN | SESSION_STATE_WS_FAILED)))
     {
         CHIAKI_LOGV(session->log, "chiaki_holepunch_session_create: Waiting for websocket to open...");
-        err = chiaki_cond_wait(&session->state_cond, &session->state_mutex);
-        assert(err == CHIAKI_ERR_SUCCESS);
+        err = chiaki_cond_timedwait(&session->state_cond, &session->state_mutex,
+            SESSION_CREATION_TIMEOUT_SEC * 1000);
+        if(err == CHIAKI_ERR_TIMEOUT)
+        {
+            ws_wait_timed_out = true;
+            break;
+        }
+
+        chiaki_mutex_unlock(&session->state_mutex);
+        chiaki_mutex_lock(&session->stop_mutex);
+        bool should_stop = session->main_should_stop;
+        chiaki_mutex_unlock(&session->stop_mutex);
+        chiaki_mutex_lock(&session->state_mutex);
+        if(should_stop)
+            break;
     }
+    bool ws_open = (session->state & SESSION_STATE_WS_OPEN) != 0;
     chiaki_mutex_unlock(&session->state_mutex);
+
+    if(ws_wait_timed_out)
+    {
+        CHIAKI_LOGE(session->log, "chiaki_holepunch_session_create: Timed out after %d seconds waiting for the push notification websocket to open", SESSION_CREATION_TIMEOUT_SEC);
+        stop_websocket_thread(session);
+        return CHIAKI_ERR_TIMEOUT;
+    }
 
     chiaki_mutex_lock(&session->stop_mutex);
     if(session->main_should_stop)
@@ -854,6 +988,12 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_holepunch_session_create(Session* session)
         return err;
     }
     chiaki_mutex_unlock(&session->stop_mutex);
+
+    if(!ws_open)
+    {
+        CHIAKI_LOGE(session->log, "chiaki_holepunch_session_create: Push notification websocket failed to open");
+        return CHIAKI_ERR_NETWORK;
+    }
     err = http_create_session(session);
     if (err != CHIAKI_ERR_SUCCESS)
         return err;
@@ -1099,7 +1239,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_holepunch_session_start(
                 err = CHIAKI_ERR_UNKNOWN;
                 break;
             }
-            err = decode_customdata1(custom_data1, session->custom_data1, sizeof(session->custom_data1));
+            err = decode_customdata1(session->log, custom_data1, session->custom_data1, sizeof(session->custom_data1));
             if (err != CHIAKI_ERR_SUCCESS)
             {
                 CHIAKI_LOGE(session->log, "chiaki_holepunch_session_start: Failed to decode \"customData1\": '%s' with error %s", custom_data1, chiaki_error_string(err));
@@ -1245,6 +1385,12 @@ static ChiakiErrorCode http_ps4_session_wakeup(Session *session)
 
     char host_url_starter[128];
     char host_url[128];
+    if (strlen(user_profile_url) >= sizeof(host_url))
+    {
+        CHIAKI_LOGE(session->log, "http_ps4_session_wakeup: user profile url too long (%zu bytes), rejecting", strlen(user_profile_url));
+        err = CHIAKI_ERR_UNKNOWN;
+        goto cleanup_json;
+    }
     memcpy(host_url, user_profile_url, strlen(user_profile_url) + 1);
     // Get just the base url
     remove_substring(host_url, "https://");
@@ -1635,9 +1781,40 @@ offer_cleanup:
     return err;
 }
 
+CHIAKI_EXPORT void chiaki_holepunch_session_force_port_guessing(Session *session, bool enabled)
+{
+    session->force_port_guessing = enabled;
+}
+
+CHIAKI_EXPORT void chiaki_holepunch_session_set_ws_fqdn_override(Session *session, const char *fqdn)
+{
+    if(session->ws_fqdn_override)
+    {
+        free(session->ws_fqdn_override);
+        session->ws_fqdn_override = NULL;
+    }
+    if(fqdn && *fqdn)
+        session->ws_fqdn_override = strdup(fqdn);
+}
+
+CHIAKI_EXPORT void chiaki_holepunch_session_set_port_guessing_ports(Session* session, int count)
+{
+    if(count > 0)
+        session->port_guessing_count = count;
+}
+
+CHIAKI_EXPORT void chiaki_holepunch_session_set_port_guessing_socks(Session* session, int count)
+{
+    if(count > 0)
+        session->port_guessing_socks = count;
+}
+
 CHIAKI_EXPORT void chiaki_holepunch_session_fini(Session* session)
 {
-    if(session->ws_open)
+    chiaki_mutex_lock(&session->state_mutex);
+    bool ws_open = session->ws_open;
+    chiaki_mutex_unlock(&session->state_mutex);
+    if(ws_open && session->ws_thread_created)
     {
         ChiakiErrorCode err = deleteSession(session);
         if(err != CHIAKI_ERR_SUCCESS)
@@ -1676,11 +1853,13 @@ CHIAKI_EXPORT void chiaki_holepunch_session_fini(Session* session)
             }
             clear_notification(session, notif);
         }
-        chiaki_mutex_lock(&session->stop_mutex);
-        session->ws_thread_should_stop = true;
-        chiaki_mutex_unlock(&session->stop_mutex);
-        chiaki_stop_pipe_stop(&session->select_pipe);
-        chiaki_thread_join(&session->ws_thread, NULL);
+    }
+    stop_websocket_thread(session);
+    if(session->upnp_thread_running)
+    {
+        CHIAKI_LOGI(session->log, "Waiting for UPnP discovery thread to finish...");
+        chiaki_thread_join(&session->upnp_thread, NULL);
+        session->upnp_thread_running = false;
     }
     if(session->gw.data)
     {
@@ -1696,7 +1875,7 @@ CHIAKI_EXPORT void chiaki_holepunch_session_fini(Session* session)
             if(upnp_delete_udp_port_mapping(session->log, &session->gw, session->local_port_data))
                 CHIAKI_LOGI(session->log, "Deleted UPNP local port data mapping");
             else
-                CHIAKI_LOGE(session->log, "Couldn't delete UPNP local port data mapping"); 
+                CHIAKI_LOGE(session->log, "Couldn't delete UPNP local port data mapping");
         }
         free(session->gw.data);
         free(session->gw.urls);
@@ -1711,6 +1890,8 @@ CHIAKI_EXPORT void chiaki_holepunch_session_fini(Session* session)
         curl_share_cleanup(session->curl_share);
     if (session->ws_fqdn)
         free(session->ws_fqdn);
+    if (session->ws_fqdn_override)
+        free(session->ws_fqdn_override);
     if (session->ws_notification_queue)
     {
         chiaki_mutex_lock(&session->notif_mutex);
@@ -1960,8 +2141,30 @@ static void random_uuidv4(char* out)
  *
  * @param user Pointer to the session context
 */
+static bool websocket_recovery_canceled(void *user)
+{
+    Session *session = user;
+    chiaki_mutex_lock(&session->stop_mutex);
+    bool stop = session->ws_thread_should_stop || session->main_should_stop;
+    chiaki_mutex_unlock(&session->stop_mutex);
+    return stop;
+}
+
+static int websocket_transfer_progress(void *user, curl_off_t total_down, curl_off_t down,
+    curl_off_t total_up, curl_off_t up)
+{
+    (void)total_down; (void)down; (void)total_up; (void)up;
+    return chiaki_aia_should_stop(user) ? 1 : 0;
+}
+
 static void* websocket_thread_func(void *user) {
     Session* session = (Session*) user;
+    ChiakiAiaControl recovery_control = {
+        .canceled = websocket_recovery_canceled,
+        .user = session,
+        .deadline_ms = chiaki_time_now_monotonic_ms() + SESSION_CREATION_TIMEOUT_SEC * 1000,
+    };
+    chiaki_thread_set_affinity(CHIAKI_THREAD_NAME_HOLEPUNCH);
 
     char ws_url[128] = {0};
     snprintf(ws_url, sizeof(ws_url), "wss://%s/np/pushNotification", session->ws_fqdn);
@@ -1973,6 +2176,11 @@ static void* websocket_thread_func(void *user) {
         return NULL;
     }
     struct curl_slist *headers = NULL;
+    curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, websocket_transfer_progress);
+    curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &recovery_control);
+    recovery_control.connection = curl;
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, (long)SESSION_CREATION_TIMEOUT_SEC);
     headers = curl_slist_append(headers, session->oauth_header);
     headers = curl_slist_append(headers, "Sec-WebSocket-Protocol: np-pushpacket");
     headers = curl_slist_append(headers, "User-Agent: WebSocket++/0.8.2");
@@ -1998,11 +2206,145 @@ static void* websocket_thread_func(void *user) {
     res = curl_easy_setopt(curl, CURLOPT_URL, ws_url);
     if(res != CURLE_OK)
         CHIAKI_LOGW(session->log, "websocket_thread_func: CURL setopt CURLOPT_URL failed with CURL error %s", curl_easy_strerror(res));
+    curl_easy_setopt(curl, CURLOPT_CERTINFO, 1L);
     res = curl_easy_setopt(curl, CURLOPT_CONNECT_ONLY, 2L);
     if(res != CURLE_OK)
         CHIAKI_LOGW(session->log, "websocket_thread_func: CURL setopt CURLOPT_CONNECT_ONLY failed with CURL error %s", curl_easy_strerror(res));
+    bool aia_attempted = false;
+    bool aia_blob_supported =
+        curl_easy_setopt(curl, CURLOPT_CAINFO_BLOB, NULL) == CURLE_OK;
+    const curl_version_info_data *curl_version = curl_version_info(CURLVERSION_NOW);
+    bool schannel_aia = false;
+    if(curl_version && curl_version->ssl_version && strstr(curl_version->ssl_version, "Schannel"))
+    {
+#ifdef CHIAKI_CURL_SCHANNEL_AIA
+        schannel_aia = true;
+        CHIAKI_LOGI(session->log, "websocket_thread_func: Schannel AIA recovery uses untrusted issuers and native Windows roots");
+#else
+        // Schannel treats CAINFO_BLOB as an exclusive root store. Keep native
+        // verification until recovered issuers can be supplied as untrusted data.
+        aia_blob_supported = false;
+        CHIAKI_LOGI(session->log, "websocket_thread_func: custom chain recovery disabled for Schannel to preserve Windows certificate trust");
+#endif
+    }
+#ifdef CHIAKI_LIB_ENABLE_MBEDTLS
+    // Certificate-chain recovery currently requires the OpenSSL implementation.
+    aia_blob_supported = false;
+#endif
+    if(!aia_blob_supported)
+        CHIAKI_LOGW(session->log, "websocket_thread_func: custom chain repair unavailable for this TLS backend");
+
+ws_connect_attempt:
+    if(chiaki_aia_should_stop(&recovery_control)) {
+        res = CURLE_ABORTED_BY_CALLBACK;
+        goto ws_after_recovery;
+    }
+    {
+        size_t aia_blob_len = 0;
+        char *aia_blob = NULL;
+        if(aia_blob_supported && chiaki_aia_blob_len() > 0)
+        {
+            if(schannel_aia)
+                aia_blob = chiaki_aia_blob_take(&aia_blob_len);
+            else {
+                const char *ca_path = NULL;
+                CURLcode ca_info_res = curl_easy_getinfo(curl, CURLINFO_CAINFO, &ca_path);
+                FILE *ca_file = ca_path ? fopen(ca_path, "rb") : NULL;
+                if(ca_info_res == CURLE_OK && (!ca_path || ca_file))
+                    aia_blob = chiaki_aia_blob_with_ca(ca_file, &aia_blob_len);
+                if(ca_file)
+                    fclose(ca_file);
+            }
+            if(!aia_blob)
+            {
+                CHIAKI_LOGW(session->log, "websocket_thread_func: cannot preserve the configured CA bundle, skipping chain repair");
+                aia_blob_supported = false;
+            }
+        }
+        if(aia_blob)
+        {
+            struct curl_blob ca_blob;
+            ca_blob.data = aia_blob;
+            ca_blob.len = aia_blob_len;
+            ca_blob.flags = CURL_BLOB_COPY;
+            // Cached intermediates must not terminate verification before a root.
+            long ssl_options = CURLSSLOPT_NO_PARTIALCHAIN;
+#ifdef CHIAKI_CURL_SCHANNEL_AIA
+            if(schannel_aia)
+                ssl_options |= CURLSSLOPT_SCHANNEL_AIA;
+#endif
+            CURLcode blob_res = curl_easy_setopt(curl, CURLOPT_SSL_OPTIONS, ssl_options);
+            if(blob_res == CURLE_OK)
+                blob_res = curl_easy_setopt(curl, CURLOPT_CAINFO_BLOB, &ca_blob);
+            if(blob_res != CURLE_OK)
+            {
+                CHIAKI_LOGE(session->log, "websocket_thread_func: could not apply the repaired chain: %s",
+                    curl_easy_strerror(blob_res));
+                aia_blob_supported = false;
+            }
+            free(aia_blob);
+        }
+    }
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
+    CHIAKI_LOGI(session->log, "websocket_thread_func: connecting to %s with peer verification ENABLED (aia blob %zu bytes, gen %u)",
+        session->ws_fqdn, chiaki_aia_blob_len(), chiaki_aia_blob_generation());
 
     res = curl_easy_perform(curl);
+
+    if(res != CURLE_OK && res != CURLE_HTTP_RETURNED_ERROR && !aia_attempted && !aia_blob_supported)
+    {
+        aia_attempted = true;
+        CHIAKI_LOGE(session->log, "websocket_thread_func: %s failed; custom certificate chain repair is disabled or unavailable, keeping the original TLS trust configuration",
+            session->ws_fqdn);
+    }
+    else if(res != CURLE_OK && res != CURLE_HTTP_RETURNED_ERROR && !aia_attempted)
+    {
+        aia_attempted = true;
+
+        long verify_result = 0;
+        curl_easy_getinfo(curl, CURLINFO_SSL_VERIFYRESULT, &verify_result);
+        bool certificate_failure =
+            res == CURLE_PEER_FAILED_VERIFICATION ||
+            res == CURLE_SSL_CERTPROBLEM ||
+            res == CURLE_SSL_CACERT ||
+            verify_result != 0;
+
+        if(!certificate_failure)
+        {
+            CHIAKI_LOGE(session->log, "websocket_thread_func: %s failed with %s, not a certificate problem, not attempting chain recovery",
+                session->ws_fqdn, curl_easy_strerror(res));
+            goto ws_after_recovery;
+        }
+
+        uint8_t *leaf_der = NULL;
+        size_t leaf_len = 0;
+        if(!chiaki_aia_peek_leaf(session->ws_fqdn, &leaf_der, &leaf_len, session->log, &recovery_control))
+            CHIAKI_LOGE(session->log, "websocket_thread_func: %s served no certificate to walk from", session->ws_fqdn);
+        else
+        {
+            char *recovered = NULL;
+            size_t recovered_len = 0;
+            ChiakiErrorCode aia_err = chiaki_aia_recover(leaf_der, leaf_len,
+                &recovered, &recovered_len, session->log, &recovery_control);
+            free(leaf_der);
+
+            if(aia_err == CHIAKI_ERR_SUCCESS && recovered)
+            {
+                bool cached = chiaki_aia_blob_add_pem(recovered, recovered_len);
+                free(recovered);
+                if(cached)
+                    goto ws_connect_attempt;
+            }
+            else
+                free(recovered);
+        }
+
+        CHIAKI_LOGE(session->log, "websocket_thread_func: chain recovery failed for %s, failing closed", session->ws_fqdn);
+    }
+
+ws_after_recovery:
+
     curl_slist_free_all(headers);
     if (res != CURLE_OK)
     {
@@ -2016,10 +2358,10 @@ static void* websocket_thread_func(void *user) {
         }
         goto cleanup;
     }
-    session->ws_open = true;
     CHIAKI_LOGV(session->log, "websocket_thread_func: Connected to push notification WebSocket %s", ws_url);
     ChiakiErrorCode err = chiaki_mutex_lock(&session->state_mutex);
     assert(err == CHIAKI_ERR_SUCCESS);
+    session->ws_open = true;
     session->state |= SESSION_STATE_WS_OPEN;
     log_session_state(session);
     err = chiaki_cond_signal(&session->state_cond);
@@ -2195,12 +2537,36 @@ static void* websocket_thread_func(void *user) {
                 }
                 session_message_free(msg);
             }
+            bool session_deleted = false;
+            if (notif->type == NOTIFICATION_TYPE_SESSION_DELETED)
+            {
+                const char *deleted_id = NULL;
+                json_object *body_json = NULL, *data_json = NULL, *sid_json = NULL;
+                if(notif->json
+                    && json_object_object_get_ex(notif->json, "body", &body_json)
+                    && json_object_object_get_ex(body_json, "data", &data_json)
+                    && json_object_object_get_ex(data_json, "sessionId", &sid_json)
+                    && json_object_is_type(sid_json, json_type_string))
+                {
+                    deleted_id = json_object_get_string(sid_json);
+                }
+
+                if(deleted_id && session->session_id[0]
+                    && strcmp(deleted_id, session->session_id) != 0)
+                {
+                    CHIAKI_LOGI(session->log, "websocket_thread_func: ignoring deletion of unrelated session %s (ours is %s)",
+                        deleted_id, session->session_id);
+                }
+                else
+                    session_deleted = true;
+            }
+            // Publishing transfers ownership to consumers, which may free notif immediately.
             ChiakiErrorCode mutex_err = chiaki_mutex_lock(&session->notif_mutex);
             assert(mutex_err == CHIAKI_ERR_SUCCESS);
             enqueueNq(session->ws_notification_queue, notif);
             chiaki_cond_signal(&session->notif_cond);
             chiaki_mutex_unlock(&session->notif_mutex);
-            if (notif->type == NOTIFICATION_TYPE_SESSION_DELETED)
+            if (session_deleted)
             {
                 CHIAKI_LOGI(session->log, "websocket_thread_func: Holepunch session was deleted on PSN server, exiting....");
                 goto cleanup_json;
@@ -2213,7 +2579,14 @@ cleanup_json:
     free(buf);
 cleanup:
     curl_easy_cleanup(curl);
+    chiaki_mutex_lock(&session->state_mutex);
     session->ws_open = false;
+    if(!(session->state & SESSION_STATE_WS_OPEN))
+    {
+        session->state |= SESSION_STATE_WS_FAILED;
+        chiaki_cond_signal(&session->state_cond);
+    }
+    chiaki_mutex_unlock(&session->state_mutex);
 
     return NULL;
 }
@@ -2484,7 +2857,7 @@ CHIAKI_EXPORT ChiakiErrorCode holepunch_session_create_offer(Session *session)
                         candidate_stun2->port_mapped = 0;
                         memcpy(candidate_stun2->addr, candidate_stun->addr, sizeof(candidate_stun->addr));
                         int32_t tmp = port_check;
-                        // skip well known ports 0-1024 unless current allocation is within that range since most routers don't (implies router uses those ports)
+                        // skip well known ports 0-1024 unless current allocation is within that range since most routers don't use these (it it is in range implies router uses those ports)
                         port_check += session->stun_allocation_increment;
                         if(port_check < 1024 && tmp > 1024)
                             port_check = UINT16_MAX - (1024 - port_check);
@@ -2503,7 +2876,7 @@ CHIAKI_EXPORT ChiakiErrorCode holepunch_session_create_offer(Session *session)
                 else
                 {
                     Candidate *tmp = NULL;
-                    tmp = realloc(msg.conn_request->candidates, sizeof(Candidate) * (RANDOM_ALLOCATION_GUESSES_NUMBER + 3));
+                    tmp = realloc(msg.conn_request->candidates, sizeof(Candidate) * (session->port_guessing_count + 3));
                     if(tmp)
                         msg.conn_request->candidates = tmp;
                     else
@@ -2511,26 +2884,36 @@ CHIAKI_EXPORT ChiakiErrorCode holepunch_session_create_offer(Session *session)
                         err = CHIAKI_ERR_MEMORY;
                         goto cleanup;
                     }
-                    int32_t port_check = candidate_stun->port;
-                    // Setup RANDOM_ALLOCATION_GUESSES_NUMBER STUN candidates because we have a random allocation and usually 64 port blocks are minimum
-                    for(int i=0; i<RANDOM_ALLOCATION_GUESSES_NUMBER; i++)
+                    int guess_count = session->port_guessing_count;
+                    // Setup session->port_guessing_count STUN candidates because we have a random allocation and usually 64 port blocks are minimum
+                    CHIAKI_LOGI(session->log, "Initiating random allocation guesses with %d guesses", guess_count);
+                    int32_t base_port = candidate_stun->port;
+                    for(int i=0; i<guess_count; i++)
                     {
+                        int delta;
+                        if(i == 0)
+                            delta = 0;
+                        else if(i % 2 == 1)
+                            delta = (i + 1) / 2;
+                        else
+                            delta = -(i / 2);
+                        int32_t port = base_port + delta;
+                        if(port > UINT16_MAX)
+                            port = 49152 + (port - UINT16_MAX - 1);
+                        else if(port < 1024)
+                            port = UINT16_MAX - (1024 - port);
                         Candidate *candidate_stun2 = &msg.conn_request->candidates[i];
                         candidate_stun2->type = CANDIDATE_TYPE_STUN;
                         memcpy(candidate_stun2->addr_mapped, "0.0.0.0", 8);
                         candidate_stun2->port_mapped = 0;
-                        candidate_stun2->port = port_check;
+                        candidate_stun2->port = port;
                         memcpy(candidate_stun2->addr, candidate_stun->addr, sizeof(candidate_stun->addr));
-                        port_check += 1;
-                        // use ports in IANA dynamic range if possible
-                        if(port_check > UINT16_MAX)
-                            port_check = 49152;
                     }
-                    memcpy(&msg.conn_request->candidates[RANDOM_ALLOCATION_GUESSES_NUMBER], &original_candidates[1], sizeof(Candidate));
-                    memcpy(&msg.conn_request->candidates[RANDOM_ALLOCATION_GUESSES_NUMBER + 1], &original_candidates[2], sizeof(Candidate));
-                    candidate_remote = &msg.conn_request->candidates[RANDOM_ALLOCATION_GUESSES_NUMBER];
-                    candidate_local = &msg.conn_request->candidates[RANDOM_ALLOCATION_GUESSES_NUMBER + 1];
-                    msg.conn_request->num_candidates = RANDOM_ALLOCATION_GUESSES_NUMBER + 2;
+                    memcpy(&msg.conn_request->candidates[session->port_guessing_count], &original_candidates[1], sizeof(Candidate));
+                    memcpy(&msg.conn_request->candidates[session->port_guessing_count + 1], &original_candidates[2], sizeof(Candidate));
+                    candidate_remote = &msg.conn_request->candidates[session->port_guessing_count];
+                    candidate_local = &msg.conn_request->candidates[session->port_guessing_count + 1];
+                    msg.conn_request->num_candidates = session->port_guessing_count + 2;
                 }
             }
             else
@@ -2541,6 +2924,59 @@ CHIAKI_EXPORT ChiakiErrorCode holepunch_session_create_offer(Session *session)
                     memcpy(&msg.conn_request->candidates[1], &msg.conn_request->candidates[2], sizeof(Candidate));
                     candidate_remote = &msg.conn_request->candidates[0];
                     candidate_local = &msg.conn_request->candidates[1];
+                }
+                else if(session->force_port_guessing)
+                {
+                    // Possible double NAT or port-rewriting cone NAT:
+                    // local_port != stun_port but increment is 0 (EIM on outermost NAT).
+                    // Since we can't predict the actual external port mapping, force
+                    // the random allocation path: send sequential port guesses as STUN
+                    // candidates for the console to try, and open many sockets in
+                    // check_candidates so the NAT assigns us many external ports,
+                    // maximizing the chance of overlap with the console's connection attempts.
+                    int guess_count = session->port_guessing_count;
+                    CHIAKI_LOGI(session->log, "holepunch_session_create_offer: Port rewriting NAT detected (local_port %u != stun_port %u with increment 0), forcing random allocation with %d guesses", local_port, stun_port, guess_count);
+                    session->stun_random_allocation = true;
+                    session->stun_allocation_increment = 1;
+                    Candidate original_candidates[3];
+                    memcpy(original_candidates, msg.conn_request->candidates, sizeof(Candidate) * 3);
+                    candidate_stun = &original_candidates[0];
+                    Candidate *tmp = NULL;
+                    tmp = realloc(msg.conn_request->candidates, sizeof(Candidate) * (guess_count + 3));
+                    if(tmp)
+                        msg.conn_request->candidates = tmp;
+                    else
+                    {
+                        err = CHIAKI_ERR_MEMORY;
+                        goto cleanup;
+                    }
+                    int32_t base_port = candidate_stun->port;
+                    for(int i=0; i<guess_count; i++)
+                    {
+                        int delta;
+                        if(i == 0)
+                            delta = 0;
+                        else if(i % 2 == 1)
+                            delta = (i + 1) / 2;
+                        else
+                            delta = -(i / 2);
+                        int32_t port = base_port + delta;
+                        if(port > UINT16_MAX)
+                            port = 49152 + (port - UINT16_MAX - 1);
+                        else if(port < 1024)
+                            port = UINT16_MAX - (1024 - port);
+                        Candidate *candidate_stun2 = &msg.conn_request->candidates[i];
+                        candidate_stun2->type = CANDIDATE_TYPE_STUN;
+                        memcpy(candidate_stun2->addr_mapped, "0.0.0.0", 8);
+                        candidate_stun2->port_mapped = 0;
+                        candidate_stun2->port = port;
+                        memcpy(candidate_stun2->addr, candidate_stun->addr, sizeof(candidate_stun->addr));
+                    }
+                    memcpy(&msg.conn_request->candidates[guess_count], &original_candidates[1], sizeof(Candidate));
+                    memcpy(&msg.conn_request->candidates[guess_count + 1], &original_candidates[2], sizeof(Candidate));
+                    candidate_remote = &msg.conn_request->candidates[guess_count];
+                    candidate_local = &msg.conn_request->candidates[guess_count + 1];
+                    msg.conn_request->num_candidates = guess_count + 2;
                 }
                 else
                 {
@@ -3266,11 +3702,8 @@ cleanup:
 static ChiakiErrorCode get_client_addr_local(Session *session, Candidate *local_console_candidate, char *out, size_t out_len)
 {
     ChiakiErrorCode err = CHIAKI_ERR_SUCCESS;
-#if !defined(_WIN32) && !defined(__SWITCH__) && !defined(__ANDROID__)
     bool status = false;
-#endif
 #ifdef _WIN32
-    bool status = false;
     PIP_ADAPTER_INFO pAdapterInfo;
     PIP_ADAPTER_INFO pAdapter = NULL;
 #define MALLOC(x) HeapAlloc(GetProcessHeap(), 0, (x))
@@ -3348,41 +3781,7 @@ static ChiakiErrorCode get_client_addr_local(Session *session, Candidate *local_
         CHIAKI_LOGE(session->log, "Couldn't find a valid external address!");
         return CHIAKI_ERR_NETWORK;
     }
-
-#elif defined(__ANDROID__)
-    // Android API < 24 doesn't have getifaddrs, use gethostname fallback
-    char hostname[256];
-    struct hostent *host_entry;
-    struct in_addr **addr_list;
-    
-    if (gethostname(hostname, sizeof(hostname)) != 0)
-    {
-        CHIAKI_LOGE(session->log, "gethostname failed");
-        return CHIAKI_ERR_NETWORK;
-    }
-    
-    host_entry = gethostbyname(hostname);
-    if (host_entry == NULL)
-    {
-        CHIAKI_LOGE(session->log, "gethostbyname failed");
-        return CHIAKI_ERR_NETWORK;
-    }
-    
-    addr_list = (struct in_addr **)host_entry->h_addr_list;
-    if (addr_list[0] == NULL)
-    {
-        CHIAKI_LOGE(session->log, "No addresses found");
-        return CHIAKI_ERR_NETWORK;
-    }
-    
-    if (!inet_ntop(AF_INET, addr_list[0], local_console_candidate->addr, sizeof(local_console_candidate->addr)))
-    {
-        CHIAKI_LOGE(session->log, "inet_ntop failed");
-        return CHIAKI_ERR_NETWORK;
-    }
-    
-    return CHIAKI_ERR_SUCCESS;
-
+    return err;
 #else
     struct ifaddrs *local_addrs, *current_addr;
     void *in_addr;
@@ -3440,27 +3839,25 @@ static ChiakiErrorCode get_client_addr_local(Session *session, Candidate *local_
  */
 static ChiakiErrorCode upnp_get_gateway_info(ChiakiLog *log, UPNPGatewayInfo *info)
 {
-    ChiakiErrorCode err = CHIAKI_ERR_SUCCESS;
     int success = 0;
     struct UPNPDev *devlist = upnpDiscover(
         2000 /** ms, delay*/, NULL, NULL, 0, 0, 2, &success);
-    if (devlist == NULL || err != UPNPDISCOVER_SUCCESS) {
-        CHIAKI_LOGI(log, "Failed to find UPnP-capable devices on network: err=%d", err);
+    if (devlist == NULL || success != UPNPDISCOVER_SUCCESS) {
+        CHIAKI_LOGI(log, "Failed to find UPnP-capable devices on network: err=%d", success);
         return CHIAKI_ERR_NETWORK;
     }
 
+    ChiakiErrorCode err = CHIAKI_ERR_SUCCESS;
 #if MINIUPNPC_API_VERSION >= 18
-    success = UPNP_GetValidIGD(devlist, info->urls, info->data, info->lan_ip, sizeof(info->lan_ip), NULL, 0);
+    int igd_ret = UPNP_GetValidIGD(devlist, info->urls, info->data, info->lan_ip, sizeof(info->lan_ip), NULL, 0);
 #else
-    success = UPNP_GetValidIGD(devlist, info->urls, info->data, info->lan_ip, sizeof(info->lan_ip));
+    int igd_ret = UPNP_GetValidIGD(devlist, info->urls, info->data, info->lan_ip, sizeof(info->lan_ip));
 #endif
-    if (success != 1) {
-        CHIAKI_LOGI(log, "Failed to discover internet gateway via UPnP: err=%d", err);
+    if (igd_ret != 1) {
+        CHIAKI_LOGI(log, "Failed to discover internet gateway via UPnP: err=%d", igd_ret);
         err = CHIAKI_ERR_NETWORK;
-        goto cleanup;
     }
 
-cleanup:
     freeUPNPDevlist(devlist);
     return err;
 }
@@ -3620,6 +4017,7 @@ static bool get_client_addr_remote_stun(Session *session, char *address, uint16_
 //     return true;
 // }
 
+
 /**
  * Linking to a responsive PlayStation candidate from the available console candidates
  *
@@ -3628,6 +4026,44 @@ static bool get_client_addr_remote_stun(Session *session, char *address, uint16_
  * @param[in] candidates Candidates for the console to check against
  * @param[out] out Pointer to the socket where the connection was established with the selected candidate
 */
+
+#if !defined(__SWITCH__) && !defined(__ANDROID__)
+typedef struct {
+    struct event_base *base;
+    struct event **events;
+    size_t events_capacity;
+    size_t events_count;
+    bool event_triggered;
+    chiaki_socket_t ready_sock;
+} CandidateEventContext;
+
+static void candidate_event_cb(evutil_socket_t fd, short events, void *arg)
+{
+    (void)events;
+    CandidateEventContext *ctx = arg;
+    ctx->ready_sock = (chiaki_socket_t)fd;
+    ctx->event_triggered = true;
+    if (ctx->base)
+        event_base_loopexit(ctx->base, NULL);
+}
+
+static bool candidate_event_add_socket(CandidateEventContext *ctx, chiaki_socket_t sock)
+{
+    if (CHIAKI_SOCKET_IS_INVALID(sock))
+        return true;
+    if (!ctx || ctx->events_count >= ctx->events_capacity)
+        return false;
+    struct event *ev = event_new(ctx->base, sock, EV_READ | EV_PERSIST, candidate_event_cb, ctx);
+    if (!ev)
+        return false;
+    if (event_add(ev, NULL) < 0) {
+        event_free(ev);
+        return false;
+    }
+    ctx->events[ctx->events_count++] = ev;
+    return true;
+}
+#endif
 
 static ChiakiErrorCode check_candidates(
     Session *session, Candidate* local_candidates, Candidate *candidates_received, size_t num_candidates, chiaki_socket_t *out,
@@ -3661,7 +4097,13 @@ static ChiakiErrorCode check_candidates(
     Candidate candidates[num_candidates + EXTRA_CANDIDATE_ADDRESSES];
     memcpy(candidates, candidates_received, num_candidates * sizeof(Candidate));
     int responses_received[num_candidates + EXTRA_CANDIDATE_ADDRESSES];
+#ifdef __SWITCH__
+    // Use poll() on Switch — select() fails when FD numbers >= FD_SETSIZE (256)
+    struct pollfd *pollfds = NULL;
+#endif
+#ifdef __ANDROID__
     fd_set fds;
+#endif
     bool failed = true;
     char service_remote[6];
     struct addrinfo hints;
@@ -3669,17 +4111,29 @@ static ChiakiErrorCode check_candidates(
     hints.ai_socktype = SOCK_DGRAM;
     hints.ai_family = AF_UNSPEC;
     struct addrinfo *addr_remote;
-    chiaki_socket_t socks[RANDOM_ALLOCATION_SOCKS_NUMBER];
+    int socks_count = 0;
+    int socks_capacity = 0;
+    chiaki_socket_t *socks = NULL;
 
     if(session->stun_random_allocation)
     {
-        for (int i=0; i < RANDOM_ALLOCATION_SOCKS_NUMBER; i++)
+        socks_capacity = session->port_guessing_socks;
+        socks = calloc(socks_capacity, sizeof(chiaki_socket_t));
+        if(!socks)
+        {
+            err = CHIAKI_ERR_MEMORY;
+            goto cleanup_sockets;
+        }
+        for(int i = 0; i < socks_capacity; i++)
+            socks[i] = CHIAKI_INVALID_SOCKET;
+        int socks_to_open = socks_capacity;
+        for (int i=0; i < socks_to_open; i++)
         {
             socks[i] = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
             if (CHIAKI_SOCKET_IS_INVALID(socks[i]))
             {
-                CHIAKI_LOGE(session->log, "check_candidates: Creating ipv4 socket %d failed", i);
-                continue;
+                CHIAKI_LOGE(session->log, "check_candidates: Creating ipv4 socket %d failed, stopping (opened %d sockets)", i, socks_count);
+                break;
             }
             struct sockaddr_in client_addr;
             memset(&client_addr, 0, sizeof(client_addr));
@@ -3748,7 +4202,9 @@ static ChiakiErrorCode check_candidates(
                 }
                 continue;
             }
+            socks_count++;
         }
+        CHIAKI_LOGI(session->log, "check_candidates: Opened %d NAT probing sockets", socks_count);
     }
     for (int i=0; i < num_candidates; i++)
     {
@@ -3773,7 +4229,7 @@ static ChiakiErrorCode check_candidates(
                 {
                     if (sendto(session->ipv4_sock, (CHIAKI_SOCKET_BUF_TYPE) request_buf[0], sizeof(request_buf[0]), 0, (struct sockaddr *)&addrs[i], lens[i]) < 0)
                     {
-                        CHIAKI_LOGW(session->log, "check_candidates: Sending request failed for %s:%d with error: " CHIAKI_SOCKET_ERROR_FMT, candidate->addr, candidate->port, CHIAKI_SOCKET_ERROR_VALUE);
+                        CHIAKI_LOGW(session->log, "check_candidates: Sending request failed for %s:%d (type %d) with error: " CHIAKI_SOCKET_ERROR_FMT, candidate->addr, candidate->port, candidate->type, CHIAKI_SOCKET_ERROR_VALUE);
                         err = CHIAKI_ERR_NETWORK;
                         freeaddrinfo(addr_remote);
                         continue;
@@ -3781,7 +4237,7 @@ static ChiakiErrorCode check_candidates(
                 }
                 if(session->stun_random_allocation && ((candidate->type == CANDIDATE_TYPE_STATIC && !sent) || candidate->type == CANDIDATE_TYPE_STUN))
                 {
-                    for (int j=0; j<RANDOM_ALLOCATION_SOCKS_NUMBER; j++)
+                    for (int j=0; j<socks_count; j++)
                     {
                         if(CHIAKI_SOCKET_IS_INVALID(socks[j]))
                             continue;
@@ -3804,7 +4260,7 @@ static ChiakiErrorCode check_candidates(
                 {
                     if (sendto(session->ipv6_sock, (CHIAKI_SOCKET_BUF_TYPE) request_buf[0], sizeof(request_buf[0]), 0, (struct sockaddr *)&addrs[i], lens[i]) < 0)
                     {
-                        CHIAKI_LOGW(session->log, "check_candidates: Sending request failed for %s:%d with error: " CHIAKI_SOCKET_ERROR_FMT, candidate->addr, candidate->port, CHIAKI_SOCKET_ERROR_VALUE);
+                        CHIAKI_LOGW(session->log, "check_candidates: Sending request failed for %s:%d (type %d) with error: " CHIAKI_SOCKET_ERROR_FMT, candidate->addr, candidate->port, candidate->type, CHIAKI_SOCKET_ERROR_VALUE);
                         err = CHIAKI_ERR_NETWORK;
                         freeaddrinfo(addr_remote);
                         continue;
@@ -3832,14 +4288,137 @@ static ChiakiErrorCode check_candidates(
     bool responded = false;
     bool connecting = false;
     int retry_counter = 0;
-    chiaki_socket_t maxfd = -1;
-    struct timeval tv;
+#if !defined(__SWITCH__) && !defined(__ANDROID__)
+    CandidateEventContext poll_ctx = {0};
+    size_t socket_slots = 0;
+    if (!CHIAKI_SOCKET_IS_INVALID(session->ipv4_sock))
+        socket_slots++;
+    if (!CHIAKI_SOCKET_IS_INVALID(session->ipv6_sock))
+        socket_slots++;
+    if (session->stun_random_allocation)
+        socket_slots += socks_count;
+    if (socket_slots == 0)
+    {
+        err = CHIAKI_ERR_NETWORK;
+        goto cleanup_sockets;
+    }
+    poll_ctx.base = event_base_new();
+    if (!poll_ctx.base)
+    {
+        err = CHIAKI_ERR_MEMORY;
+        goto cleanup_sockets;
+    }
+    poll_ctx.events = calloc(socket_slots, sizeof(struct event *));
+    if (!poll_ctx.events)
+    {
+        err = CHIAKI_ERR_MEMORY;
+        goto cleanup_sockets;
+    }
+    poll_ctx.events_capacity = socket_slots;
+    if (!candidate_event_add_socket(&poll_ctx, session->ipv4_sock) ||
+        !candidate_event_add_socket(&poll_ctx, session->ipv6_sock))
+    {
+        err = CHIAKI_ERR_MEMORY;
+        goto cleanup_sockets;
+    }
+    if (session->stun_random_allocation)
+    {
+        for (int i = 0; i < socks_count; i++)
+        {
+            if (CHIAKI_SOCKET_IS_INVALID(socks[i]))
+                continue;
+            if (!candidate_event_add_socket(&poll_ctx, socks[i]))
+            {
+                err = CHIAKI_ERR_MEMORY;
+                goto cleanup_sockets;
+            }
+        }
+    }
+#endif
+#ifdef __SWITCH__
+    int poll_capacity = 0;
+    if(!CHIAKI_SOCKET_IS_INVALID(session->ipv4_sock))
+        poll_capacity++;
+    if(!CHIAKI_SOCKET_IS_INVALID(session->ipv6_sock))
+        poll_capacity++;
+    if(session->stun_random_allocation)
+        poll_capacity += socks_count;
+    if(poll_capacity == 0)
+    {
+        err = CHIAKI_ERR_NETWORK;
+        goto cleanup_sockets;
+    }
+    pollfds = calloc(poll_capacity, sizeof(struct pollfd));
+    if(!pollfds)
+    {
+        err = CHIAKI_ERR_MEMORY;
+        goto cleanup_sockets;
+    }
+#endif
 
     while (!selected_candidate)
     {
-        // Reset fd_set before each select() call 
+        bool timed_out = false;
+        chiaki_socket_t ready_sock = CHIAKI_INVALID_SOCKET;
+#if !defined(__SWITCH__)
+        struct timeval timeout;
+#endif
+#ifdef __SWITCH__
+        nfds_t npollfds = 0;
+        if(!CHIAKI_SOCKET_IS_INVALID(session->ipv4_sock))
+        {
+            pollfds[npollfds].fd = session->ipv4_sock;
+            pollfds[npollfds].events = POLLIN;
+            pollfds[npollfds].revents = 0;
+            npollfds++;
+        }
+        if(!CHIAKI_SOCKET_IS_INVALID(session->ipv6_sock))
+        {
+            pollfds[npollfds].fd = session->ipv6_sock;
+            pollfds[npollfds].events = POLLIN;
+            pollfds[npollfds].revents = 0;
+            npollfds++;
+        }
+        if(session->stun_random_allocation)
+        {
+            for(int i=0; i<socks_count; i++)
+            {
+                if(CHIAKI_SOCKET_IS_INVALID(socks[i]))
+                    continue;
+                pollfds[npollfds].fd = socks[i];
+                pollfds[npollfds].events = POLLIN;
+                pollfds[npollfds].revents = 0;
+                npollfds++;
+            }
+        }
+        int timeout_ms = connecting
+            ? SELECT_CANDIDATE_CONNECTION_SEC * 1000
+            : (int)(SELECT_CANDIDATE_TIMEOUT_SEC * 1000);
+
+        int ret = poll(pollfds, npollfds, timeout_ms);
+        if (ret < 0 && errno != EINTR)
+        {
+            CHIAKI_LOGE(session->log, "check_candidates: poll() failed with error: " CHIAKI_SOCKET_ERROR_FMT, CHIAKI_SOCKET_ERROR_VALUE);
+            err = CHIAKI_ERR_NETWORK;
+            goto cleanup_sockets;
+        }
+        else if (ret == 0)
+        {
+            timed_out = true;
+        }
+        else
+        {
+            for(nfds_t pi = 0; pi < npollfds; pi++)
+            {
+                if(!(pollfds[pi].revents & POLLIN))
+                    continue;
+                ready_sock = pollfds[pi].fd;
+                break;
+            }
+        }
+#elif defined(__ANDROID__)
+        chiaki_socket_t maxfd = -1;
         FD_ZERO(&fds);
-        maxfd = -1;
         if(!CHIAKI_SOCKET_IS_INVALID(session->ipv4_sock))
         {
             FD_SET(session->ipv4_sock, &fds);
@@ -3853,8 +4432,10 @@ static ChiakiErrorCode check_candidates(
         }
         if(session->stun_random_allocation)
         {
-            for(int i=0; i<RANDOM_ALLOCATION_SOCKS_NUMBER; i++)
+            for(int i=0; i<socks_count; i++)
             {
+                if(CHIAKI_SOCKET_IS_INVALID(socks[i]))
+                    continue;
                 if(socks[i] > maxfd)
                     maxfd = socks[i];
                 FD_SET(socks[i], &fds);
@@ -3863,25 +4444,85 @@ static ChiakiErrorCode check_candidates(
         maxfd = maxfd + 1;
         if(connecting)
         {
-            tv.tv_sec = SELECT_CANDIDATE_CONNECTION_SEC;
-            tv.tv_usec = 0;
+            timeout.tv_sec = SELECT_CANDIDATE_CONNECTION_SEC;
+            timeout.tv_usec = 0;
         }
         else
         {
-            tv.tv_usec = SELECT_CANDIDATE_TIMEOUT_SEC * SECOND_US;
-            tv.tv_sec = 0;
+            timeout.tv_usec = (int)(SELECT_CANDIDATE_TIMEOUT_SEC * SECOND_US);
+            timeout.tv_sec = 0;
         }
-        int ret = select(maxfd, &fds, NULL, NULL, &tv);
-#ifdef _WIN32
-	    if (ret < 0 && WSAGetLastError() != WSAEINTR)
-#else
-	    if (ret < 0 && errno != EINTR)
-#endif
+        int ret = select(maxfd, &fds, NULL, NULL, &timeout);
+        if (ret < 0 && errno != EINTR)
         {
             CHIAKI_LOGE(session->log, "check_candidates: Select failed with error: " CHIAKI_SOCKET_ERROR_FMT, CHIAKI_SOCKET_ERROR_VALUE);
             err = CHIAKI_ERR_NETWORK;
             goto cleanup_sockets;
-        } else if (ret == 0)
+        }
+        else if (ret == 0)
+        {
+            timed_out = true;
+        }
+        else
+        {
+            if (!CHIAKI_SOCKET_IS_INVALID(session->ipv4_sock) && FD_ISSET(session->ipv4_sock, &fds))
+            {
+                ready_sock = session->ipv4_sock;
+            }
+            else if (!CHIAKI_SOCKET_IS_INVALID(session->ipv6_sock) && FD_ISSET(session->ipv6_sock, &fds))
+            {
+                ready_sock = session->ipv6_sock;
+            }
+            else
+            {
+                for(int i=0; i<socks_count; i++)
+                {
+                    if(CHIAKI_SOCKET_IS_INVALID(socks[i]))
+                        continue;
+                    if(!FD_ISSET(socks[i], &fds))
+                        continue;
+                    ready_sock = socks[i];
+                    int ttl = 64;
+                    if (setsockopt(ready_sock, IPPROTO_IP, IP_TTL, (const CHIAKI_SOCKET_BUF_TYPE)&ttl, sizeof(ttl)) < 0)
+                    {
+                        CHIAKI_LOGE(session->log, "setsockopt(IP_TTL) failed with error" CHIAKI_SOCKET_ERROR_FMT, CHIAKI_SOCKET_ERROR_VALUE);
+                        if (!CHIAKI_SOCKET_IS_INVALID(socks[i]))
+                        {
+                            CHIAKI_SOCKET_CLOSE(socks[i]);
+                            socks[i] = CHIAKI_INVALID_SOCKET;
+                        }
+                        err = CHIAKI_ERR_UNKNOWN;
+                        goto cleanup_sockets;
+                    }
+                    break;
+                }
+            }
+        }
+#else
+        if (connecting)
+        {
+            timeout.tv_sec = SELECT_CANDIDATE_CONNECTION_SEC;
+            timeout.tv_usec = 0;
+        }
+        else
+        {
+            timeout.tv_sec = 0;
+            timeout.tv_usec = (int)(SELECT_CANDIDATE_TIMEOUT_SEC * SECOND_US);
+        }
+        poll_ctx.event_triggered = false;
+        poll_ctx.ready_sock = CHIAKI_INVALID_SOCKET;
+        event_base_loopexit(poll_ctx.base, &timeout);
+        int ret = event_base_dispatch(poll_ctx.base);
+        if (ret < 0)
+        {
+            CHIAKI_LOGE(session->log, "check_candidates: event_base_dispatch failed");
+            err = CHIAKI_ERR_NETWORK;
+            goto cleanup_sockets;
+        }
+        timed_out = !poll_ctx.event_triggered;
+        ready_sock = poll_ctx.ready_sock;
+#endif
+        if (timed_out)
         {
             if (CHIAKI_SOCKET_IS_INVALID(selected_sock))
             {
@@ -3911,69 +4552,68 @@ static ChiakiErrorCode check_candidates(
                             continue;
                         }
                     }
-                    continue;                    
+                    continue;
                 }
                 else if(received_response && !connecting)
                 {
                     connecting = true;
                     continue;
                 }
-                // No responsive candidate within timeout, terminate with error
-                CHIAKI_LOGE(session->log, "check_candidates: Select timed out");
+                CHIAKI_LOGE(session->log, "check_candidates: Waiting for candidate responses timed out");
                 err = CHIAKI_ERR_HOST_UNREACH;
                 goto cleanup_sockets;
             }
-            // Otherwise, we have a responsive candidate, break out of loop
             break;
         }
 
         Candidate *candidate = NULL;
-        chiaki_socket_t candidate_sock = CHIAKI_INVALID_SOCKET;
-        socklen_t recv_len;
-        if (!(CHIAKI_SOCKET_IS_INVALID(session->ipv4_sock)) && FD_ISSET(session->ipv4_sock, &fds))
+        chiaki_socket_t candidate_sock = ready_sock;
+        socklen_t recv_len = sizeof(struct sockaddr_in6);
+        if(candidate_sock == session->ipv4_sock)
         {
-            candidate_sock = session->ipv4_sock;
             recv_len = sizeof(struct sockaddr_in);
         }
-        else if (!(CHIAKI_SOCKET_IS_INVALID(session->ipv6_sock)) && FD_ISSET(session->ipv6_sock, &fds))
+        else if(candidate_sock == session->ipv6_sock)
         {
-            candidate_sock = session->ipv6_sock;
             recv_len = sizeof(struct sockaddr_in6);
         }
-        else
+        else if(session->stun_random_allocation)
         {
-            for(int j=0; j<RANDOM_ALLOCATION_SOCKS_NUMBER; j++)
+            bool found = false;
+            for(int j=0; j<socks_count; j++)
             {
-                if(!(CHIAKI_SOCKET_IS_INVALID(socks[j])) && FD_ISSET(socks[j], &fds))
-                {
-                    candidate_sock = socks[j];
-                    recv_len = sizeof(struct sockaddr_in);
+                if(socks[j] != candidate_sock)
+                    continue;
+                found = true;
+                recv_len = sizeof(struct sockaddr_in);
 #ifdef _WIN32
-                    DWORD ttl = 64;
+                DWORD ttl = 64;
 #else
-                    int ttl = 64;
+                int ttl = 64;
 #endif
-                    if (setsockopt(socks[j], IPPROTO_IP, IP_TTL, (const CHIAKI_SOCKET_BUF_TYPE)&ttl, sizeof(ttl)) < 0)
+                if (setsockopt(candidate_sock, IPPROTO_IP, IP_TTL, (const CHIAKI_SOCKET_BUF_TYPE)&ttl, sizeof(ttl)) < 0)
+                {
+                    CHIAKI_LOGE(session->log, "setsockopt(IP_TTL) failed with error" CHIAKI_SOCKET_ERROR_FMT, CHIAKI_SOCKET_ERROR_VALUE);
+                    if (!CHIAKI_SOCKET_IS_INVALID(socks[j]))
                     {
-                        CHIAKI_LOGE(session->log, "setsockopt(IP_TTL) failed with error" CHIAKI_SOCKET_ERROR_FMT, CHIAKI_SOCKET_ERROR_VALUE);
-                        if (!CHIAKI_SOCKET_IS_INVALID(socks[j]))
-                        {
-                            CHIAKI_SOCKET_CLOSE(socks[j]);
-                            socks[j] = CHIAKI_INVALID_SOCKET;
-                        }
-                        err = CHIAKI_ERR_UNKNOWN;
-                        goto cleanup_sockets;
+                        CHIAKI_SOCKET_CLOSE(socks[j]);
+                        socks[j] = CHIAKI_INVALID_SOCKET;
                     }
-                    break;
+                    err = CHIAKI_ERR_UNKNOWN;
+                    goto cleanup_sockets;
                 }
+                break;
             }
+            if (!found)
+                candidate_sock = CHIAKI_INVALID_SOCKET;
         }
         if(CHIAKI_SOCKET_IS_INVALID(candidate_sock))
         {
-            CHIAKI_LOGE(session->log, "check_candidates: Select returned an invalid socket!");
+            CHIAKI_LOGE(session->log, "check_candidates: Waiting loop returned but no socket has data!");
             err = CHIAKI_ERR_UNKNOWN;
             goto cleanup_sockets;
         }
+
 
         struct sockaddr* recv_address;
         // allocate up to sockaddr in6 since that's what may be needed
@@ -4158,7 +4798,7 @@ static ChiakiErrorCode check_candidates(
     }
     if(session->stun_random_allocation)
     {
-        for(int j=0; j<RANDOM_ALLOCATION_SOCKS_NUMBER; j++)
+        for(int j=0; j<socks_count; j++)
         {
             if(!CHIAKI_SOCKET_IS_INVALID(socks[j]) && socks[j] != selected_sock)
             {
@@ -4176,6 +4816,18 @@ static ChiakiErrorCode check_candidates(
     }
     else if(err != CHIAKI_ERR_SUCCESS)
         goto cleanup_sockets;
+
+#if !defined(__SWITCH__) && !defined(__ANDROID__)
+    for (size_t i = 0; i < poll_ctx.events_count; i++)
+        event_free(poll_ctx.events[i]);
+    free(poll_ctx.events);
+    poll_ctx.events = NULL;
+    if (poll_ctx.base)
+    {
+        event_base_free(poll_ctx.base);
+        poll_ctx.base = NULL;
+    }
+#endif
 
     memset(selected_candidate->addr_mapped, 0, sizeof(selected_candidate->addr_mapped));
     bool local = false;
@@ -4228,9 +4880,28 @@ static ChiakiErrorCode check_candidates(
     memcpy(out_candidate, selected_candidate, sizeof(Candidate));
     session->ipv4_sock = CHIAKI_INVALID_SOCKET;
     session->ipv6_sock = CHIAKI_INVALID_SOCKET;
+#ifdef __SWITCH__
+    free(pollfds);
+#endif
+    free(socks);
     return CHIAKI_ERR_SUCCESS;
 
 cleanup_sockets:
+#if !defined(__SWITCH__) && !defined(__ANDROID__)
+    for (size_t i = 0; poll_ctx.events && i < poll_ctx.events_count; i++)
+        event_free(poll_ctx.events[i]);
+    free(poll_ctx.events);
+    poll_ctx.events = NULL;
+    if (poll_ctx.base)
+    {
+        event_base_free(poll_ctx.base);
+        poll_ctx.base = NULL;
+    }
+#endif
+#ifdef __SWITCH__
+    free(pollfds);
+    pollfds = NULL;
+#endif
     if(!CHIAKI_SOCKET_IS_INVALID(session->ipv4_sock))
     {
         CHIAKI_SOCKET_CLOSE(session->ipv4_sock);
@@ -4243,7 +4914,7 @@ cleanup_sockets:
     }
     if(session->stun_random_allocation)
     {
-        for(int j=0; j<RANDOM_ALLOCATION_SOCKS_NUMBER; j++)
+        for(int j=0; j<socks_count; j++)
         {
             if(!CHIAKI_SOCKET_IS_INVALID(socks[j]))
             {
@@ -4252,6 +4923,7 @@ cleanup_sockets:
             }
         }
     }
+    free(socks);
     return err;
 }
 
@@ -4473,22 +5145,35 @@ static void log_session_state(Session *session)
  * Decode the customdata1 for use
  *
  * @param[in] customdata1 A char pointer to the customdata1 that arrived via the websocket
+ * @param[in] log Pointer to a ChiakiLog used for reporting unexpected lengths
  * @param[out] out The decoded customdata1 for use in the remote registration
- * @param[out] out_len The length of the decoded customdata1
-*/
+ * @param[in] out_len The length of the decoded customdata1
+ */
 
-static ChiakiErrorCode decode_customdata1(const char *customdata1, uint8_t *out, size_t out_len)
+#define CUSTOMDATA1_EXTRA_BYTES_MAX 4
+
+static ChiakiErrorCode decode_customdata1(ChiakiLog *log, const char *customdata1, uint8_t *out, size_t out_len)
 {
     uint8_t customdata1_round1[24];
-    size_t decoded_len = sizeof(customdata1_round1);
-    ChiakiErrorCode err = chiaki_base64_decode(customdata1, strlen(customdata1), customdata1_round1, &decoded_len);
+    uint8_t customdata1_round2[24];
+    size_t round1_len = sizeof(customdata1_round1);
+    size_t round2_len = sizeof(customdata1_round2);
+    ChiakiErrorCode err = chiaki_base64_decode(customdata1, strlen(customdata1), customdata1_round1, &round1_len);
     if (err != CHIAKI_ERR_SUCCESS)
         return err;
-    err = chiaki_base64_decode((const char*)customdata1_round1, decoded_len, out, &decoded_len);
+    err = chiaki_base64_decode((const char*)customdata1_round1, round1_len, customdata1_round2, &round2_len);
     if (err != CHIAKI_ERR_SUCCESS)
         return err;
-    if (decoded_len != out_len)
+    if (round2_len < out_len)
         return CHIAKI_ERR_UNKNOWN;
+    if (round2_len > out_len + CUSTOMDATA1_EXTRA_BYTES_MAX)
+    {
+        CHIAKI_LOGV(log, "decode_customdata1: customData1 decoded to %zu bytes (max %zu)", round2_len, out_len + CUSTOMDATA1_EXTRA_BYTES_MAX);
+        return CHIAKI_ERR_UNKNOWN;
+    }
+    if (round2_len > out_len)
+        CHIAKI_LOGI(log, "decode_customdata1: customData1 contains %zu extra byte(s); ignoring extras", round2_len - out_len);
+    memcpy(out, customdata1_round2, out_len);
     return CHIAKI_ERR_SUCCESS;
 }
 
@@ -4663,24 +5348,38 @@ cleanup:
 static ChiakiErrorCode clear_notification(
     Session *session, Notification *notification)
 {
-    bool found = false;
     NotificationQueue *nq = session->ws_notification_queue;
     chiaki_mutex_lock(&session->notif_mutex);
-    while (nq->rear != NULL)
+    Notification *prev = NULL;
+    Notification *curr = nq->front;
+    while (curr != NULL && curr != notification)
     {
-        if(nq->front == notification)
-        {
-            found = true;
-            dequeueNq(nq);
-            break;
-        }
-        dequeueNq(nq);
+        prev = curr;
+        curr = curr->next;
     }
-    chiaki_mutex_unlock(&session->notif_mutex);
-    if (found)
-        return CHIAKI_ERR_SUCCESS;
-    else
+
+    if (curr == NULL)
+    {
+        chiaki_mutex_unlock(&session->notif_mutex);
         return CHIAKI_ERR_UNKNOWN;
+    }
+
+    if (prev)
+        prev->next = curr->next;
+    else
+        nq->front = curr->next;
+
+    if (curr == nq->rear)
+        nq->rear = prev;
+
+    json_object_put(curr->json);
+    curr->json = NULL;
+    free(curr->json_buf);
+    curr->json_buf = NULL;
+    free(curr);
+
+    chiaki_mutex_unlock(&session->notif_mutex);
+    return CHIAKI_ERR_SUCCESS;
 }
 
 /**
@@ -5055,7 +5754,7 @@ static ChiakiErrorCode session_message_serialize(
 {
     ChiakiErrorCode err = CHIAKI_ERR_SUCCESS;
 
-    // Since the official remote play app doesn't send valid JSON half the time,
+    // Since the console expects this message in a format that is not always valid JSON,
     // we can't use a proper JSON library to serialize the message. Instead, we
     // use snprintf to build the JSON string manually.
     char localpeeraddr_json[128] = {0};
@@ -5215,7 +5914,7 @@ static ChiakiErrorCode short_message_serialize(
 {
     ChiakiErrorCode err = CHIAKI_ERR_SUCCESS;
 
-    // Since the official remote play app doesn't send valid JSON half the time,
+    // Since the console expects this message in a format that is not always valid JSON,
     // we can't use a proper JSON library to serialize the message. Instead, we
     // use snprintf to build the JSON string manually.
 
@@ -5336,6 +6035,12 @@ static ChiakiErrorCode get_stun_servers(Session *session)
     char *ptr = strtok(response_data.data, "\n");
     while(ptr != NULL && session->num_stun_servers <= 9)
     {
+        if (strlen(ptr) >= sizeof(server_strings[0]))
+        {
+            CHIAKI_LOGW(session->log, "get_stun_servers: STUN host line too long (%zu bytes), skipping", strlen(ptr));
+            ptr = strtok(NULL, "\n");
+            continue;
+        }
         strcpy(server_strings[session->num_stun_servers], ptr);
         session->num_stun_servers++;
 		ptr = strtok(NULL, "\n");
@@ -5419,6 +6124,13 @@ static ChiakiErrorCode get_stun_servers(Session *session)
     ptr = strtok(response_data.data, "\n");
     while(ptr != NULL && session->num_stun_servers_ipv6 <= 9)
     {
+        // require the leading [ and bound the copy against the row size
+        if (ptr[0] != '[' || strlen(ptr + 1) >= sizeof(server_strings_ipv6[0]))
+        {
+            CHIAKI_LOGW(session->log, "get_stun_servers: IPv6 STUN line malformed or too long, skipping");
+            ptr = strtok(NULL, "\n");
+            continue;
+        }
         // omit leading [
         strcpy(server_strings_ipv6[session->num_stun_servers_ipv6], ptr + 1);
         session->num_stun_servers_ipv6++;
